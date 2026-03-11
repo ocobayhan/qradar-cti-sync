@@ -1,0 +1,5 @@
+- [x] Create project skeleton and documentation
+- [x] Implement interactive CLI wizard
+- [x] Implement feed ingestion and normalization
+- [x] Implement QRadar reference set sync flow
+- [x] Add automated tests

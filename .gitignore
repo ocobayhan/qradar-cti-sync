@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+config/*.json
+!config/*.example.json
+state/
+tests/.tmp_state/

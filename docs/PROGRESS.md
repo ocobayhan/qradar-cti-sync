@@ -1,0 +1,12 @@
+# Progress
+
+## 2026-03-11
+
+- Created initial `qradar-cti-sync` project skeleton in `C:\CodexProje\qradar-cti-sync`.
+- Defined the first implementation scope: interactive CLI, feed collection, normalization, scoring, QRadar reference set sync.
+- Confirmed current IBM QRadar documentation for reference set creation and item insertion through the REST API.
+- Implemented the CLI commands `init`, `run`, and `list-sources`.
+- Added built-in collectors for Feodo, SSLBL, URLhaus, and OpenPhish feeds.
+- Implemented normalization, deduplication, confidence filtering, source-level intervals, local run state, and QRadar reference set publishing.
+- Added unit tests and verified them successfully with `python -m unittest discover -s tests -v`.
+- Added handoff documentation for moving the project into a new private GitHub repository and running it in a new environment.

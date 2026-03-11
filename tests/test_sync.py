@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+import shutil
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from qradar_cti_sync.models import AppConfig, IOCRecord, QRadarConfig, SourceConfig
+from qradar_cti_sync.sync import aggregate_records, run_sync_cycle
+
+
+class FakeSourceClient:
+    def __init__(self) -> None:
+        self.records = {
+            "source-a": [
+                IOCRecord("8.8.8.8", "ip", "source-a", 80, "8.8.8.8"),
+                IOCRecord("example.com", "domain", "source-a", 70, "example.com"),
+            ],
+            "source-b": [
+                IOCRecord("8.8.8.8", "ip", "source-b", 85, "8.8.8.8"),
+            ],
+        }
+
+    def fetch(self, source_config: SourceConfig) -> list[IOCRecord]:
+        return self.records[source_config.name]
+
+
+class FakeQRadarClient:
+    def __init__(self) -> None:
+        self.created: list[tuple[str, str]] = []
+        self.added: list[tuple[str, list[str]]] = []
+
+    def ensure_reference_set(self, name: str, element_type: str, time_to_live: str, timeout_type: str) -> None:
+        self.created.append((name, element_type))
+
+    def add_values(self, reference_set_name: str, values: list[str], source: str) -> int:
+        self.added.append((reference_set_name, list(values)))
+        return len(values)
+
+
+class SyncTests(unittest.TestCase):
+    def test_aggregate_records_deduplicates_and_keeps_best_confidence(self) -> None:
+        records = [
+            IOCRecord("8.8.8.8", "ip", "a", 70, "8.8.8.8"),
+            IOCRecord("8.8.8.8", "ip", "b", 90, "8.8.8.8"),
+        ]
+        aggregated = aggregate_records(records, min_confidence=50)
+        self.assertEqual(aggregated["ip"]["8.8.8.8"].confidence, 90)
+        self.assertEqual(aggregated["ip"]["8.8.8.8"].sources, {"a", "b"})
+
+    def test_run_sync_cycle_writes_to_expected_reference_sets(self) -> None:
+        temp_dir = Path(__file__).resolve().parents[1] / "tests" / ".tmp_state"
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            config = AppConfig(
+                qradar=QRadarConfig(base_url="https://qradar.local", api_token="secret"),
+                sources=[SourceConfig(name="source-a"), SourceConfig(name="source-b")],
+                output_dir=str(temp_dir),
+                min_confidence=60,
+            )
+            result = run_sync_cycle(config, FakeSourceClient(), FakeQRadarClient(), dry_run=False)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        self.assertEqual(result["unique_ip_count"], 1)
+        self.assertEqual(result["unique_domain_count"], 1)
+        self.assertEqual(result["published_ip_count"], 1)
+        self.assertEqual(result["published_domain_count"], 1)
+
+    def test_run_sync_cycle_skips_source_until_interval_elapses(self) -> None:
+        temp_dir = Path(__file__).resolve().parents[1] / "tests" / ".tmp_state"
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            config = AppConfig(
+                qradar=QRadarConfig(base_url="https://qradar.local", api_token="secret"),
+                sources=[SourceConfig(name="source-a", interval_seconds=3600)],
+                output_dir=str(temp_dir),
+                min_confidence=60,
+            )
+            first_run = run_sync_cycle(config, FakeSourceClient(), FakeQRadarClient(), dry_run=True)
+            second_run = run_sync_cycle(config, FakeSourceClient(), FakeQRadarClient(), dry_run=True)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        self.assertEqual(first_run["source_counts"]["source-a"], 2)
+        self.assertEqual(second_run["source_counts"], {})
+        self.assertEqual(second_run["skipped_sources"]["source-a"], "interval_not_elapsed")
+
+
+if __name__ == "__main__":
+    unittest.main()
