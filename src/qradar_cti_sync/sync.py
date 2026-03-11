@@ -6,7 +6,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from qradar_cti_sync.models import AggregatedIOC, AppConfig, IOCRecord
-from qradar_cti_sync.qradar import QRadarClient
+from qradar_cti_sync.publisher import Publisher
 from qradar_cti_sync.sources import SourceClient
 
 
@@ -42,7 +42,7 @@ def load_state(state_path: Path) -> dict:
 def run_sync_cycle(
     config: AppConfig,
     source_client: SourceClient,
-    qradar_client: QRadarClient | None,
+    publisher: Publisher | None,
     dry_run: bool = False,
 ) -> dict[str, int]:
     state_path = config.output_path / "last_run.json"
@@ -78,25 +78,8 @@ def run_sync_cycle(
 
     published_ip_count = 0
     published_domain_count = 0
-    if qradar_client and not dry_run:
-        qradar_client.ensure_reference_set(
-            config.qradar.ip_reference_set,
-            element_type="IP",
-            time_to_live=config.qradar.time_to_live,
-            timeout_type=config.qradar.timeout_type,
-        )
-        qradar_client.ensure_reference_set(
-            config.qradar.domain_reference_set,
-            element_type="ALN",
-            time_to_live=config.qradar.time_to_live,
-            timeout_type=config.qradar.timeout_type,
-        )
-        published_ip_count = qradar_client.add_values(config.qradar.ip_reference_set, ip_values, "qradar-cti-sync")
-        published_domain_count = qradar_client.add_values(
-            config.qradar.domain_reference_set,
-            domain_values,
-            "qradar-cti-sync",
-        )
+    if publisher and not dry_run:
+        published_ip_count, published_domain_count = publisher.publish(config, ip_values, domain_values)
 
     state_payload = {
         "last_run_epoch": now,
@@ -114,8 +97,8 @@ def run_sync_cycle(
     return state_payload
 
 
-def run_scheduler(config: AppConfig, source_client: SourceClient, qradar_client: QRadarClient, dry_run: bool) -> None:
+def run_scheduler(config: AppConfig, source_client: SourceClient, publisher: Publisher, dry_run: bool) -> None:
     while True:
-        result = run_sync_cycle(config, source_client, qradar_client, dry_run=dry_run)
+        result = run_sync_cycle(config, source_client, publisher, dry_run=dry_run)
         print(json.dumps(result, indent=2))
         time.sleep(config.poll_interval_seconds)

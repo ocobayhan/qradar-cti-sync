@@ -10,3 +10,4 @@
 - Implemented normalization, deduplication, confidence filtering, source-level intervals, local run state, and QRadar reference set publishing.
 - Added unit tests and verified them successfully with `python -m unittest discover -s tests -v`.
 - Added handoff documentation for moving the project into a new private GitHub repository and running it in a new environment.
+- Added a file publish mode so IOC output can be tested locally before QRadar is available.

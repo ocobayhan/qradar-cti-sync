@@ -31,6 +31,15 @@ def prompt_int(prompt: str, default: int) -> int:
     return int(answer) if answer else default
 
 
+def prompt_choice(prompt: str, choices: set[str], default: str) -> str:
+    answer = input(f"{prompt} [{default}]: ").strip().lower()
+    if not answer:
+        return default
+    if answer not in choices:
+        raise ValueError(f"Unsupported choice: {answer}")
+    return answer
+
+
 def build_config_interactively() -> AppConfig:
     print("QRadar CTI Sync initialization")
     base_url = input("QRadar base URL (example: https://qradar.local): ").strip().rstrip("/")
@@ -45,6 +54,8 @@ def build_config_interactively() -> AppConfig:
     poll_interval_seconds = prompt_int("Sync interval in seconds", 3600)
     min_confidence = prompt_int("Minimum confidence to publish", 50)
     output_dir = input("State directory [state]: ").strip() or "state"
+    publish_mode = prompt_choice("Publish mode (qradar/file)", {"qradar", "file"}, "qradar")
+    file_output_path = input("Local file output path [state/published_iocs.txt]: ").strip() or "state/published_iocs.txt"
 
     print("\nSelect sources by number, separated with commas:")
     source_names = list(BUILTIN_SOURCES)
@@ -83,4 +94,6 @@ def build_config_interactively() -> AppConfig:
         poll_interval_seconds=poll_interval_seconds,
         output_dir=output_dir,
         min_confidence=min_confidence,
+        publish_mode=publish_mode,
+        file_output_path=file_output_path,
     )

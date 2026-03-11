@@ -41,5 +41,7 @@
   ],
   "poll_interval_seconds": 900,
   "output_dir": "state",
-  "min_confidence": 60
+  "min_confidence": 60,
+  "publish_mode": "qradar",
+  "file_output_path": "state/published_iocs.txt"
 }

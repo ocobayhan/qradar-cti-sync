@@ -8,6 +8,7 @@ import shutil
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from qradar_cti_sync.models import AppConfig, IOCRecord, QRadarConfig, SourceConfig
+from qradar_cti_sync.publisher import FilePublisher
 from qradar_cti_sync.sync import aggregate_records, run_sync_cycle
 
 
@@ -40,6 +41,11 @@ class FakeQRadarClient:
         return len(values)
 
 
+class FakePublisher:
+    def publish(self, config: AppConfig, ip_values: list[str], domain_values: list[str]) -> tuple[int, int]:
+        return len(ip_values), len(domain_values)
+
+
 class SyncTests(unittest.TestCase):
     def test_aggregate_records_deduplicates_and_keeps_best_confidence(self) -> None:
         records = [
@@ -61,7 +67,7 @@ class SyncTests(unittest.TestCase):
                 output_dir=str(temp_dir),
                 min_confidence=60,
             )
-            result = run_sync_cycle(config, FakeSourceClient(), FakeQRadarClient(), dry_run=False)
+            result = run_sync_cycle(config, FakeSourceClient(), FakePublisher(), dry_run=False)
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
         self.assertEqual(result["unique_ip_count"], 1)
@@ -80,13 +86,37 @@ class SyncTests(unittest.TestCase):
                 output_dir=str(temp_dir),
                 min_confidence=60,
             )
-            first_run = run_sync_cycle(config, FakeSourceClient(), FakeQRadarClient(), dry_run=True)
-            second_run = run_sync_cycle(config, FakeSourceClient(), FakeQRadarClient(), dry_run=True)
+            first_run = run_sync_cycle(config, FakeSourceClient(), FakePublisher(), dry_run=True)
+            second_run = run_sync_cycle(config, FakeSourceClient(), FakePublisher(), dry_run=True)
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
         self.assertEqual(first_run["source_counts"]["source-a"], 2)
         self.assertEqual(second_run["source_counts"], {})
         self.assertEqual(second_run["skipped_sources"]["source-a"], "interval_not_elapsed")
+
+    def test_file_publisher_writes_expected_output(self) -> None:
+        temp_dir = Path(__file__).resolve().parents[1] / "tests" / ".tmp_state"
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            config = AppConfig(
+                qradar=QRadarConfig(base_url="https://qradar.local", api_token="secret"),
+                sources=[SourceConfig(name="source-a")],
+                output_dir=str(temp_dir),
+                file_output_path=str(temp_dir / "published_iocs.txt"),
+                publish_mode="file",
+                min_confidence=60,
+            )
+            result = run_sync_cycle(config, FakeSourceClient(), FilePublisher(), dry_run=False)
+            content = (temp_dir / "published_iocs.txt").read_text(encoding="utf-8")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        self.assertEqual(result["published_ip_count"], 1)
+        self.assertEqual(result["published_domain_count"], 1)
+        self.assertIn("[ip]", content)
+        self.assertIn("8.8.8.8", content)
+        self.assertIn("[domain]", content)
+        self.assertIn("example.com", content)
 
 
 if __name__ == "__main__":

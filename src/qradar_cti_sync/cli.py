@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from qradar_cti_sync.config import build_config_interactively, load_config, save_config
+from qradar_cti_sync.publisher import FilePublisher, QRadarPublisher
 from qradar_cti_sync.qradar import QRadarClient
 from qradar_cti_sync.sources import SourceClient
 from qradar_cti_sync.sync import run_scheduler, run_sync_cycle
@@ -63,17 +64,26 @@ def command_list_sources(as_json: bool) -> int:
 def command_run(config_path: str, once: bool, dry_run: bool) -> int:
     config = load_config(Path(config_path))
     source_client = SourceClient(verify_tls=config.qradar.verify_tls)
-    qradar_client = QRadarClient(
-        base_url=config.qradar.base_url,
-        api_token=config.qradar.api_token,
-        api_version=config.qradar.api_version,
-        verify_tls=config.qradar.verify_tls,
-    )
+    publisher = None
+    if config.publish_mode == "qradar":
+        qradar_client = QRadarClient(
+            base_url=config.qradar.base_url,
+            api_token=config.qradar.api_token,
+            api_version=config.qradar.api_version,
+            verify_tls=config.qradar.verify_tls,
+        )
+        publisher = QRadarPublisher(qradar_client)
+    elif config.publish_mode == "file":
+        publisher = FilePublisher()
+    else:
+        raise ValueError(f"Unsupported publish mode: {config.publish_mode}")
     if once:
-        result = run_sync_cycle(config, source_client, qradar_client, dry_run=dry_run)
+        result = run_sync_cycle(config, source_client, publisher, dry_run=dry_run)
         print(json.dumps(result, indent=2))
         return 0
-    run_scheduler(config, source_client, qradar_client, dry_run=dry_run)
+    if publisher is None:
+        raise ValueError("Publisher could not be created")
+    run_scheduler(config, source_client, publisher, dry_run=dry_run)
     return 0
 
 

@@ -3,5 +3,6 @@ __pycache__/
 *.pyc
 config/*.json
 !config/*.example.json
+!config/local_file_test.json
 state/
 tests/.tmp_state/

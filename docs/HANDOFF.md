@@ -118,6 +118,11 @@ python -m qradar_cti_sync run --config config\qradar_cti_sync.json --once --dry-
 python -m qradar_cti_sync run --config config\qradar_cti_sync.json --once
 ```
 
+Ready-made local file test config:
+
+- [config/local_file_test.json](/C:/CodexProje/qradar-cti-sync/config/local_file_test.json)
+- This config uses `publish_mode=file`, so live feed results are written to `state/published_iocs.txt` instead of QRadar.
+
 Linux variant:
 
 ```bash

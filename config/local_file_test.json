@@ -1,0 +1,33 @@
+{
+  "qradar": {
+    "base_url": "https://qradar-not-used.local",
+    "api_token": "NOT_USED_IN_FILE_MODE",
+    "api_version": "16.0",
+    "verify_tls": true,
+    "ip_reference_set": "TEST_CTI_IPS",
+    "domain_reference_set": "TEST_CTI_DOMAINS",
+    "time_to_live": "7 days",
+    "timeout_type": "LAST_SEEN"
+  },
+  "sources": [
+    {
+      "name": "abuse_ch_feodo_ip_blocklist",
+      "enabled": true,
+      "weight": 75,
+      "min_confidence": 75,
+      "interval_seconds": 3600
+    },
+    {
+      "name": "openphish_feed",
+      "enabled": true,
+      "weight": 65,
+      "min_confidence": 65,
+      "interval_seconds": 1800
+    }
+  ],
+  "poll_interval_seconds": 3600,
+  "output_dir": "state",
+  "min_confidence": 60,
+  "publish_mode": "file",
+  "file_output_path": "state/published_iocs.txt"
+}

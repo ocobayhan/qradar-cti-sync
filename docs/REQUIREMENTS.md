@@ -11,6 +11,7 @@
 - Write domain indicators into a configurable QRadar ALN reference set.
 - Create missing reference sets automatically.
 - Support dry-run execution without writing to QRadar.
+- Support a local file publish mode for environments where QRadar is not yet available.
 - Persist configuration and last run metadata locally.
 - Allow each configured source to have its own refresh interval.
 
