@@ -28,6 +28,25 @@ def aggregate_records(records: list[IOCRecord], min_confidence: int) -> dict[str
     return grouped
 
 
+def filter_by_source_matches(
+    aggregated: dict[str, dict[str, AggregatedIOC]],
+    ip_min_source_matches: int,
+    domain_min_source_matches: int,
+) -> dict[str, dict[str, AggregatedIOC]]:
+    thresholds = {
+        "ip": max(1, ip_min_source_matches),
+        "domain": max(1, domain_min_source_matches),
+    }
+    return {
+        indicator_type: {
+            value: item
+            for value, item in bucket.items()
+            if len(item.sources) >= thresholds[indicator_type]
+        }
+        for indicator_type, bucket in aggregated.items()
+    }
+
+
 def write_state(state_path: Path, payload: dict) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -73,13 +92,24 @@ def run_sync_cycle(
         source_last_success_epoch[source_config.name] = now
 
     aggregated = aggregate_records(all_records, config.min_confidence)
+    publishable = filter_by_source_matches(
+        aggregated,
+        config.ip_min_source_matches,
+        config.domain_min_source_matches,
+    )
     ip_values = sorted(aggregated["ip"])
     domain_values = sorted(aggregated["domain"])
+    publishable_ip_values = sorted(publishable["ip"])
+    publishable_domain_values = sorted(publishable["domain"])
 
     published_ip_count = 0
     published_domain_count = 0
     if publisher and not dry_run:
-        published_ip_count, published_domain_count = publisher.publish(config, ip_values, domain_values)
+        published_ip_count, published_domain_count = publisher.publish(
+            config,
+            publishable_ip_values,
+            publishable_domain_values,
+        )
 
     state_payload = {
         "last_run_epoch": now,
@@ -91,6 +121,10 @@ def run_sync_cycle(
         "published_domain_count": published_domain_count,
         "unique_ip_count": len(ip_values),
         "unique_domain_count": len(domain_values),
+        "publishable_ip_count": len(publishable_ip_values),
+        "publishable_domain_count": len(publishable_domain_values),
+        "ip_min_source_matches": config.ip_min_source_matches,
+        "domain_min_source_matches": config.domain_min_source_matches,
         "dry_run": dry_run,
     }
     write_state(state_path, state_payload)

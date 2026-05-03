@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from qradar_cti_sync.models import AppConfig, IOCRecord, QRadarConfig, SourceConfig
 from qradar_cti_sync.publisher import FilePublisher
-from qradar_cti_sync.sync import aggregate_records, run_sync_cycle
+from qradar_cti_sync.sync import aggregate_records, filter_by_source_matches, run_sync_cycle
 
 
 class FakeSourceClient:
@@ -56,6 +56,18 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(aggregated["ip"]["8.8.8.8"].confidence, 90)
         self.assertEqual(aggregated["ip"]["8.8.8.8"].sources, {"a", "b"})
 
+    def test_filter_by_source_matches_applies_type_specific_thresholds(self) -> None:
+        records = [
+            IOCRecord("8.8.8.8", "ip", "a", 70, "8.8.8.8"),
+            IOCRecord("8.8.8.8", "ip", "b", 90, "8.8.8.8"),
+            IOCRecord("1.1.1.1", "ip", "a", 80, "1.1.1.1"),
+            IOCRecord("example.com", "domain", "a", 70, "example.com"),
+        ]
+        aggregated = aggregate_records(records, min_confidence=50)
+        filtered = filter_by_source_matches(aggregated, ip_min_source_matches=2, domain_min_source_matches=1)
+        self.assertEqual(list(filtered["ip"]), ["8.8.8.8"])
+        self.assertEqual(list(filtered["domain"]), ["example.com"])
+
     def test_run_sync_cycle_writes_to_expected_reference_sets(self) -> None:
         temp_dir = Path(__file__).resolve().parents[1] / "tests" / ".tmp_state"
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -66,12 +78,16 @@ class SyncTests(unittest.TestCase):
                 sources=[SourceConfig(name="source-a"), SourceConfig(name="source-b")],
                 output_dir=str(temp_dir),
                 min_confidence=60,
+                ip_min_source_matches=2,
+                domain_min_source_matches=1,
             )
             result = run_sync_cycle(config, FakeSourceClient(), FakePublisher(), dry_run=False)
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
         self.assertEqual(result["unique_ip_count"], 1)
         self.assertEqual(result["unique_domain_count"], 1)
+        self.assertEqual(result["publishable_ip_count"], 1)
+        self.assertEqual(result["publishable_domain_count"], 1)
         self.assertEqual(result["published_ip_count"], 1)
         self.assertEqual(result["published_domain_count"], 1)
 

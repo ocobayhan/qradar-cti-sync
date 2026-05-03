@@ -27,6 +27,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--once", action="store_true", help="Run a single sync cycle and exit")
     run_parser.add_argument("--dry-run", action="store_true", help="Do not write indicators to QRadar")
 
+    web_parser = subparsers.add_parser("web", help="Start the local web UI")
+    web_parser.add_argument("--config", default="config/qradar_cti_sync.json", help="Config file path")
+    web_parser.add_argument("--host", default="127.0.0.1", help="Bind address")
+    web_parser.add_argument("--port", default=8080, type=int, help="Bind port")
+
     list_parser = subparsers.add_parser("list-sources", help="Show built-in sources")
     list_parser.add_argument("--json", action="store_true", help="Output source list as JSON")
     return parser
@@ -87,6 +92,13 @@ def command_run(config_path: str, once: bool, dry_run: bool) -> int:
     return 0
 
 
+def command_web(config_path: str, host: str, port: int) -> int:
+    from qradar_cti_sync.web import run_web_server
+
+    run_web_server(Path(config_path), host, port)
+    return 0
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
@@ -94,6 +106,8 @@ def main() -> int:
         return command_init(args.output)
     if args.command == "run":
         return command_run(args.config, args.once, args.dry_run)
+    if args.command == "web":
+        return command_web(args.config, args.host, args.port)
     if args.command == "list-sources":
         return command_list_sources(args.json)
     parser.error(f"Unknown command {args.command}")

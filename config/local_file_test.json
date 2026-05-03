@@ -28,6 +28,8 @@
   "poll_interval_seconds": 3600,
   "output_dir": "state",
   "min_confidence": 60,
+  "ip_min_source_matches": 1,
+  "domain_min_source_matches": 1,
   "publish_mode": "file",
   "file_output_path": "state/published_iocs.txt"
 }

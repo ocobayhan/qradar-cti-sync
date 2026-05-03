@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "qradar-cti-sync"
 version = "0.1.0"
-description = "CLI app that collects CTI indicators and syncs them into QRadar reference sets."
+description = "App that collects CTI indicators, previews them in a web UI, and syncs them into QRadar reference sets."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

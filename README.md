@@ -1,12 +1,14 @@
 # QRadar CTI Sync
 
-QRadar CTI Sync is a Python CLI application that collects IOC data from selected threat intelligence feeds, normalizes IP and domain indicators, and writes them into QRadar reference sets on a schedule.
+QRadar CTI Sync is a Python application that collects IOC data from selected threat intelligence feeds, normalizes IP and domain indicators, lets operators review publishable indicators in a web UI, and writes approved results into QRadar reference sets or a local file.
 
 ## Features
 
 - Interactive setup wizard for QRadar and feed configuration
+- Local web UI for feed selection, IOC preview, and publish threshold tuning
 - Built-in support for common open CTI feeds
 - IOC normalization, deduplication, and basic confidence scoring
+- Separate IP and domain thresholds for minimum source matches before publishing
 - Automatic reference set creation for IP and domain sets
 - Optional local file output for testing without QRadar
 - Stateful sync loop with dry-run support
@@ -17,8 +19,11 @@ QRadar CTI Sync is a Python CLI application that collects IOC data from selected
 python -m venv .venv
 .venv\Scripts\activate
 python -m qradar_cti_sync init
+python -m qradar_cti_sync web --config config\qradar_cti_sync.json
 python -m qradar_cti_sync run --config config\qradar_cti_sync.json --once
 ```
+
+Open `http://127.0.0.1:8080` after starting the web UI. Use Preview feeds to collect enabled CTI sources and inspect unique versus publishable IP/domain indicators before writing anything to QRadar.
 
 ## Built-in Sources
 
@@ -38,6 +43,7 @@ python -m qradar_cti_sync run --config config\qradar_cti_sync.json --once
 - Reference sets are created with `POST /reference_data/sets`.
 - Indicators are added with `POST /reference_data/sets/{name}`.
 - For offline or pre-QRadar testing, set `publish_mode` to `file` and review the generated text file.
+- `ip_min_source_matches` and `domain_min_source_matches` control how many selected feeds must contain the same indicator before it is publishable.
 - IBM documents the required create parameters (`name`, `element_type`, optional TTL settings) and set updates via the REST API documentation and admin guides:
   - https://www.ibm.com/docs/SS42VS_7.4/com.ibm.qradar.doc/t_qradar_adm_create_ref_data_collection_api.html
   - https://www.ibm.com/docs/sv/SS42VS_7.4/com.ibm.qradar.doc/t_qradar_ug_assets_using_restful_api.html

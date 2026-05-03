@@ -33,6 +33,8 @@ class AppConfig:
     poll_interval_seconds: int = 3600
     output_dir: str = "state"
     min_confidence: int = 50
+    ip_min_source_matches: int = 1
+    domain_min_source_matches: int = 1
     publish_mode: str = "qradar"
     file_output_path: str = "state/published_iocs.txt"
 
@@ -47,6 +49,8 @@ class AppConfig:
             "poll_interval_seconds": self.poll_interval_seconds,
             "output_dir": self.output_dir,
             "min_confidence": self.min_confidence,
+            "ip_min_source_matches": self.ip_min_source_matches,
+            "domain_min_source_matches": self.domain_min_source_matches,
             "publish_mode": self.publish_mode,
             "file_output_path": self.file_output_path,
         }
@@ -61,6 +65,8 @@ class AppConfig:
             poll_interval_seconds=payload.get("poll_interval_seconds", 3600),
             output_dir=payload.get("output_dir", "state"),
             min_confidence=payload.get("min_confidence", 50),
+            ip_min_source_matches=payload.get("ip_min_source_matches", 1),
+            domain_min_source_matches=payload.get("domain_min_source_matches", 1),
             publish_mode=payload.get("publish_mode", "qradar"),
             file_output_path=payload.get("file_output_path", "state/published_iocs.txt"),
         )

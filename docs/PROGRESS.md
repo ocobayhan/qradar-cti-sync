@@ -11,3 +11,10 @@
 - Added unit tests and verified them successfully with `python -m unittest discover -s tests -v`.
 - Added handoff documentation for moving the project into a new private GitHub repository and running it in a new environment.
 - Added a file publish mode so IOC output can be tested locally before QRadar is available.
+
+## 2026-05-04
+
+- Added separate IP and domain minimum-source-match thresholds before publishing.
+- Added a local web UI for selecting CTI sources, editing QRadar/file output settings, previewing collected IOC feeds, and publishing filtered indicators to a local file.
+- Updated CLI with `web` command for starting the browser-based CTI feed manager.
+- Added tests for source-match filtering and web preview publishability.
