@@ -18,3 +18,4 @@
 - Added a local web UI for selecting CTI sources, editing QRadar/file output settings, previewing collected IOC feeds, and publishing filtered indicators to a local file.
 - Updated CLI with `web` command for starting the browser-based CTI feed manager.
 - Added tests for source-match filtering and web preview publishability.
+- Restyled the web UI into a dark command-center layout with sidebar navigation and separated screens for overview, sources, rules, publishing, and preview.
