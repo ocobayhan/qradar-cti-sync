@@ -18,11 +18,60 @@
       "interval_seconds": 3600
     },
     {
+      "name": "abuse_ch_sslbl_ip_blocklist",
+      "enabled": true,
+      "weight": 70,
+      "min_confidence": 70,
+      "interval_seconds": 3600
+    },
+    {
+      "name": "abuse_ch_urlhaus_online",
+      "enabled": true,
+      "weight": 65,
+      "min_confidence": 65,
+      "interval_seconds": 3600
+    },
+    {
       "name": "openphish_feed",
       "enabled": true,
       "weight": 65,
       "min_confidence": 65,
       "interval_seconds": 1800
+    }
+  ],
+  "qradar_targets": [
+    {
+      "name": "primary",
+      "base_url": "https://qradar-not-used.local",
+      "api_token": "NOT_USED_IN_FILE_MODE",
+      "api_version": "16.0",
+      "verify_tls": true
+    }
+  ],
+  "publish_rules": [
+    {
+      "name": "All selected IPs",
+      "indicator_type": "ip",
+      "reference_set": "TEST_CTI_IPS",
+      "target_name": "primary",
+      "enabled": true,
+      "min_confidence": 60,
+      "min_source_matches": 1,
+      "source_names": [],
+      "time_to_live": "7 days",
+      "timeout_type": "LAST_SEEN"
+    },
+    {
+      "name": "All selected Domains",
+      "indicator_type": "domain",
+      "reference_set": "TEST_CTI_DOMAINS",
+      "target_name": "primary",
+      "enabled": true,
+      "min_confidence": 60,
+      "min_source_matches": 1,
+      "source_names": [],
+      "time_to_live": "7 days",
+      "timeout_type": "LAST_SEEN"
     }
   ],
   "poll_interval_seconds": 3600,

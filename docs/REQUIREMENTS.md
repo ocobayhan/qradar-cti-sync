@@ -9,7 +9,10 @@
 - Support scheduled synchronization at configurable intervals.
 - Normalize indicators into IP and domain types before publishing.
 - Deduplicate indicators gathered from multiple feeds.
-- Allow separate IP and domain publish thresholds based on how many selected sources contain the same indicator.
+- Allow multiple publish rules, each with its own IOC type, confidence threshold, source-match threshold, source scope, QRadar target, and reference set name.
+- Allow source-specific rules so a trusted feed can be published directly without requiring agreement from other feeds.
+- Support separate reference sets for different confidence bands, such as medium-confidence and high-confidence IP/domain lists.
+- Support multiple QRadar targets so the same application can publish selected rule outputs to different QRadar instances.
 - Show unique and publishable indicator counts before QRadar synchronization.
 - Write IP indicators into a configurable QRadar IP reference set.
 - Write domain indicators into a configurable QRadar ALN reference set.

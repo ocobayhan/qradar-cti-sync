@@ -8,10 +8,17 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from qradar_cti_sync.config import load_config, save_config
-from qradar_cti_sync.models import AggregatedIOC, AppConfig, QRadarConfig, SourceConfig
+from qradar_cti_sync.models import (
+    AggregatedIOC,
+    AppConfig,
+    PublishRule,
+    QRadarConfig,
+    QRadarTargetConfig,
+    SourceConfig,
+)
 from qradar_cti_sync.publisher import FilePublisher
 from qradar_cti_sync.sources import BUILTIN_SOURCES, SourceClient
-from qradar_cti_sync.sync import aggregate_records, filter_by_source_matches
+from qradar_cti_sync.sync import aggregate_records, evaluate_publish_rules
 
 
 @dataclass(slots=True)
@@ -19,7 +26,7 @@ class PreviewResult:
     source_counts: dict[str, int]
     source_errors: dict[str, str]
     unique: dict[str, list[AggregatedIOC]]
-    publishable: dict[str, list[AggregatedIOC]]
+    rule_matches: dict[str, list[AggregatedIOC]]
 
 
 def default_config() -> AppConfig:
@@ -36,6 +43,31 @@ def default_config() -> AppConfig:
     return AppConfig(
         qradar=QRadarConfig(base_url="https://qradar.example.local", api_token="REPLACE_ME"),
         sources=sources,
+        qradar_targets=[
+            QRadarTargetConfig(
+                name="primary",
+                base_url="https://qradar.example.local",
+                api_token="REPLACE_ME",
+            )
+        ],
+        publish_rules=[
+            PublishRule(
+                name="High confidence IP",
+                indicator_type="ip",
+                reference_set="CTI_IP_IOCS_HIGH",
+                target_name="primary",
+                min_confidence=80,
+                min_source_matches=2,
+            ),
+            PublishRule(
+                name="High confidence Domain",
+                indicator_type="domain",
+                reference_set="CTI_DOMAIN_IOCS_HIGH",
+                target_name="primary",
+                min_confidence=80,
+                min_source_matches=2,
+            ),
+        ],
         poll_interval_seconds=3600,
         output_dir="state",
         min_confidence=60,
@@ -69,16 +101,15 @@ def collect_preview(config: AppConfig, source_client: SourceClient) -> PreviewRe
         source_counts[source_config.name] = len(fetched)
 
     aggregated = aggregate_records(records, config.min_confidence)
-    publishable = filter_by_source_matches(
-        aggregated,
-        config.ip_min_source_matches,
-        config.domain_min_source_matches,
-    )
+    rule_matches = evaluate_publish_rules(records, config.publish_rules)
     return PreviewResult(
         source_counts=source_counts,
         source_errors=source_errors,
         unique={key: sorted(value.values(), key=lambda item: item.value) for key, value in aggregated.items()},
-        publishable={key: sorted(value.values(), key=lambda item: item.value) for key, value in publishable.items()},
+        rule_matches={
+            key: sorted(value.values(), key=lambda item: item.value)
+            for key, value in rule_matches.items()
+        },
     )
 
 
@@ -105,18 +136,36 @@ def config_from_form(form: dict[str, list[str]], current: AppConfig) -> AppConfi
                 )
             )
 
+    qradar_targets = current.qradar_targets
+    if "targets_present" in form:
+        qradar_targets = targets_from_form(form, current)
+
+    publish_rules = current.publish_rules
+    if "rules_present" in form:
+        publish_rules = rules_from_form(form, current)
+
+    primary_target = qradar_targets[0] if qradar_targets else QRadarTargetConfig(
+        name="primary",
+        base_url=current.qradar.base_url,
+        api_token=current.qradar.api_token,
+        api_version=current.qradar.api_version,
+        verify_tls=current.qradar.verify_tls,
+    )
+
     return AppConfig(
         qradar=QRadarConfig(
-            base_url=_str_value(form, "qradar_base_url", current.qradar.base_url).rstrip("/"),
-            api_token=_str_value(form, "qradar_api_token", current.qradar.api_token),
-            api_version=_str_value(form, "qradar_api_version", current.qradar.api_version),
-            verify_tls=_bool_value(form, "qradar_verify_tls", current.qradar.verify_tls),
+            base_url=primary_target.base_url.rstrip("/"),
+            api_token=primary_target.api_token,
+            api_version=primary_target.api_version,
+            verify_tls=primary_target.verify_tls,
             ip_reference_set=_str_value(form, "ip_reference_set", current.qradar.ip_reference_set),
             domain_reference_set=_str_value(form, "domain_reference_set", current.qradar.domain_reference_set),
             time_to_live=_str_value(form, "time_to_live", current.qradar.time_to_live),
             timeout_type=current.qradar.timeout_type,
         ),
         sources=sources,
+        qradar_targets=qradar_targets,
+        publish_rules=publish_rules,
         poll_interval_seconds=_int_value(form, "poll_interval_seconds", current.poll_interval_seconds),
         output_dir=_str_value(form, "output_dir", current.output_dir),
         min_confidence=_int_value(form, "min_confidence", current.min_confidence),
@@ -131,6 +180,73 @@ def config_from_form(form: dict[str, list[str]], current: AppConfig) -> AppConfi
     )
 
 
+def targets_from_form(form: dict[str, list[str]], current: AppConfig) -> list[QRadarTargetConfig]:
+    targets: list[QRadarTargetConfig] = []
+    for index in range(_int_value(form, "target_count", len(current.qradar_targets))):
+        name = _str_value(form, f"target_name_{index}", "").strip()
+        base_url = _str_value(form, f"target_base_url_{index}", "").strip().rstrip("/")
+        api_token = _str_value(form, f"target_api_token_{index}", "").strip()
+        if not name or not base_url:
+            continue
+        targets.append(
+            QRadarTargetConfig(
+                name=name,
+                base_url=base_url,
+                api_token=api_token,
+                api_version=_str_value(form, f"target_api_version_{index}", "16.0"),
+                verify_tls=_bool_value(form, f"target_verify_tls_{index}", True),
+            )
+        )
+    if form.get("add_target", [""])[0] == "1":
+        targets.append(
+            QRadarTargetConfig(
+                name=f"qradar-{len(targets) + 1}",
+                base_url="https://qradar.example.local",
+                api_token="REPLACE_ME",
+            )
+        )
+    return targets or current.qradar_targets
+
+
+def rules_from_form(form: dict[str, list[str]], current: AppConfig) -> list[PublishRule]:
+    rules: list[PublishRule] = []
+    for index in range(_int_value(form, "rule_count", len(current.publish_rules))):
+        name = _str_value(form, f"rule_name_{index}", "").strip()
+        reference_set = _str_value(form, f"rule_reference_set_{index}", "").strip()
+        if not name or not reference_set:
+            continue
+        indicator_type = _choice_value(form, f"rule_indicator_type_{index}", {"ip", "domain"}, "ip")
+        rules.append(
+            PublishRule(
+                name=name,
+                indicator_type=indicator_type,
+                reference_set=reference_set,
+                target_name=_str_value(form, f"rule_target_name_{index}", "primary"),
+                enabled=_bool_value(form, f"rule_enabled_{index}", False),
+                min_confidence=_int_value(form, f"rule_min_confidence_{index}", 50),
+                min_source_matches=_int_value(form, f"rule_min_source_matches_{index}", 1),
+                source_names=form.get(f"rule_sources_{index}", []),
+                time_to_live=_str_value(form, f"rule_time_to_live_{index}", "7 days"),
+                timeout_type=_choice_value(
+                    form,
+                    f"rule_timeout_type_{index}",
+                    {"LAST_SEEN", "FIRST_SEEN"},
+                    "LAST_SEEN",
+                ),
+            )
+        )
+    if form.get("add_rule", [""])[0] == "1":
+        rules.append(
+            PublishRule(
+                name=f"New rule {len(rules) + 1}",
+                indicator_type="ip",
+                reference_set=f"CTI_RULE_{len(rules) + 1}",
+                target_name=(current.qradar_targets[0].name if current.qradar_targets else "primary"),
+            )
+        )
+    return rules or current.publish_rules
+
+
 def _str_value(form: dict[str, list[str]], name: str, default: str) -> str:
     value = form.get(name, [default])[0].strip()
     return value or default
@@ -141,6 +257,11 @@ def _int_value(form: dict[str, list[str]], name: str, default: int) -> int:
         return max(1, int(form.get(name, [str(default)])[0]))
     except ValueError:
         return default
+
+
+def _choice_value(form: dict[str, list[str]], name: str, choices: set[str], default: str) -> str:
+    value = form.get(name, [default])[0]
+    return value if value in choices else default
 
 
 def _bool_value(form: dict[str, list[str]], name: str, default: bool) -> bool:
@@ -187,9 +308,11 @@ class WebHandler(BaseHTTPRequestHandler):
         if action in {"preview", "publish_file"}:
             preview = collect_preview(config, SourceClient(verify_tls=config.qradar.verify_tls))
         if action == "publish_file" and preview:
-            ip_values = [item.value for item in preview.publishable["ip"]]
-            domain_values = [item.value for item in preview.publishable["domain"]]
-            ip_count, domain_count = FilePublisher().publish(config, ip_values, domain_values)
+            rule_matches = {
+                rule_name: {item.value: item for item in items}
+                for rule_name, items in preview.rule_matches.items()
+            }
+            ip_count, domain_count = FilePublisher().publish_rules(config, rule_matches)
             message = f"Published {ip_count} IP and {domain_count} domain indicators to {config.file_output_path}"
 
         if action in {"preview", "publish_file"}:
@@ -293,8 +416,8 @@ def page_title(tab: str) -> str:
 
 def status_text(config: AppConfig) -> str:
     return (
-        f"IP threshold {config.ip_min_source_matches}, "
-        f"domain threshold {config.domain_min_source_matches}, "
+        f"{enabled_rule_count(config)} publish rules, "
+        f"{len(config.qradar_targets)} QRadar targets, "
         f"{enabled_source_count(config)} feeds selected"
     )
 
@@ -303,13 +426,17 @@ def enabled_source_count(config: AppConfig) -> int:
     return sum(1 for source in config.sources if source.enabled)
 
 
+def enabled_rule_count(config: AppConfig) -> int:
+    return sum(1 for rule in config.publish_rules if rule.enabled)
+
+
 def render_overview_panel(config: AppConfig) -> str:
     return f"""
     <section class="panel-stack">
       <div class="metric-grid">
         <div class="metric"><span>Sources</span><strong>{enabled_source_count(config)}</strong></div>
-        <div class="metric"><span>IP match rule</span><strong>{config.ip_min_source_matches}</strong></div>
-        <div class="metric"><span>Domain match rule</span><strong>{config.domain_min_source_matches}</strong></div>
+        <div class="metric"><span>Publish rules</span><strong>{enabled_rule_count(config)}</strong></div>
+        <div class="metric"><span>QRadar targets</span><strong>{len(config.qradar_targets)}</strong></div>
         <div class="metric"><span>Publish mode</span><strong>{html.escape(config.publish_mode)}</strong></div>
       </div>
       <section class="panel">
@@ -320,8 +447,8 @@ def render_overview_panel(config: AppConfig) -> str:
         <div class="summary-list">
           <div><span>Minimum confidence</span><strong>{config.min_confidence}</strong></div>
           <div><span>Poll interval</span><strong>{config.poll_interval_seconds}s</strong></div>
-          <div><span>IP reference set</span><strong>{html.escape(config.qradar.ip_reference_set)}</strong></div>
-          <div><span>Domain reference set</span><strong>{html.escape(config.qradar.domain_reference_set)}</strong></div>
+          <div><span>First target</span><strong>{html.escape(config.qradar_targets[0].name if config.qradar_targets else "primary")}</strong></div>
+          <div><span>File output</span><strong>{html.escape(config.file_output_path)}</strong></div>
         </div>
       </section>
     </section>"""
@@ -344,49 +471,59 @@ def render_sources_panel(config: AppConfig) -> str:
 
 
 def render_rules_panel(config: AppConfig) -> str:
+    rule_rows = "\n".join(render_rule_row(config, rule, index) for index, rule in enumerate(config.publish_rules))
     return f"""
     <form method="post" class="panel-stack">
       <input type="hidden" name="tab" value="rules">
-      <section class="panel compact">
+      <input type="hidden" name="rules_present" value="1">
+      <input type="hidden" name="rule_count" value="{len(config.publish_rules)}">
+      <section class="panel">
         <div class="panel-head">
-          <h2>Filtering rules</h2>
-          <button type="submit" name="action" value="save">Save rules</button>
+          <h2>Publish rules</h2>
+          <div class="button-row">
+            <button type="submit" name="action" value="save">Save rules</button>
+            <button type="submit" name="add_rule" value="1" class="ghost-button">Add rule</button>
+          </div>
         </div>
+        <div class="rule-list">{rule_rows}</div>
+      </section>
+      <section class="panel compact">
+        <div class="panel-head"><h2>Scheduler baseline</h2></div>
         <div class="grid two">
-          {input_field("Minimum confidence", "min_confidence", config.min_confidence, "number")}
+          {input_field("Global preview confidence floor", "min_confidence", config.min_confidence, "number")}
           {input_field("Poll interval seconds", "poll_interval_seconds", config.poll_interval_seconds, "number")}
-          {input_field("IP source match threshold", "ip_min_source_matches", config.ip_min_source_matches, "number")}
-          {input_field("Domain source match threshold", "domain_min_source_matches", config.domain_min_source_matches, "number")}
         </div>
       </section>
     </form>"""
 
 
 def render_publishing_panel(config: AppConfig) -> str:
+    target_rows = "\n".join(
+        render_target_row(target, index)
+        for index, target in enumerate(config.qradar_targets)
+    )
     return f"""
     <form method="post" class="panel-stack">
       <input type="hidden" name="tab" value="publishing">
-      <input type="hidden" name="qradar_verify_tls_present" value="1">
+      <input type="hidden" name="targets_present" value="1">
+      <input type="hidden" name="target_count" value="{len(config.qradar_targets)}">
       <section class="panel">
         <div class="panel-head">
-          <h2>QRadar and file target</h2>
-          <button type="submit" name="action" value="save">Save target</button>
+          <h2>QRadar targets</h2>
+          <div class="button-row">
+            <button type="submit" name="action" value="save">Save targets</button>
+            <button type="submit" name="add_target" value="1" class="ghost-button">Add target</button>
+          </div>
         </div>
+        <div class="target-list">{target_rows}</div>
+      </section>
+      <section class="panel compact">
+        <div class="panel-head"><h2>Local output</h2></div>
         <div class="grid two">
-          {text_field("IP reference set", "ip_reference_set", config.qradar.ip_reference_set)}
-          {text_field("Domain reference set", "domain_reference_set", config.qradar.domain_reference_set)}
-          {text_field("QRadar base URL", "qradar_base_url", config.qradar.base_url)}
-          {text_field("QRadar API version", "qradar_api_version", config.qradar.api_version)}
-          {password_field("QRadar SEC token", "qradar_api_token", config.qradar.api_token)}
-          {text_field("Reference set TTL", "time_to_live", config.qradar.time_to_live)}
           {text_field("Output directory", "output_dir", config.output_dir)}
           {text_field("File output path", "file_output_path", config.file_output_path)}
         </div>
         <div class="settings-row">
-          <label class="check">
-            <input type="checkbox" name="qradar_verify_tls" {"checked" if config.qradar.verify_tls else ""}>
-            <span>Verify QRadar TLS certificates</span>
-          </label>
           <label class="field mode-field">
             <span>Publish mode</span>
             <select name="publish_mode">
@@ -417,6 +554,78 @@ def render_preview_panel(config: AppConfig, preview: PreviewResult | None) -> st
     </form>"""
 
 
+def render_rule_row(config: AppConfig, rule: PublishRule, index: int) -> str:
+    target_options = "".join(
+        f"<option value=\"{html.escape(target.name)}\" {'selected' if target.name == rule.target_name else ''}>"
+        f"{html.escape(target.name)}</option>"
+        for target in config.qradar_targets
+    )
+    source_options = "".join(
+        f"<option value=\"{html.escape(name)}\" {'selected' if name in rule.source_names else ''}>"
+        f"{html.escape(name)}</option>"
+        for name in BUILTIN_SOURCES
+    )
+    return f"""
+    <section class="rule-card">
+      <div class="rule-card-head">
+        <label class="check">
+          <input type="checkbox" name="rule_enabled_{index}" {"checked" if rule.enabled else ""}>
+          <span>Enabled</span>
+        </label>
+        <span class="badge">{html.escape(rule.indicator_type)}</span>
+      </div>
+      <div class="grid rule-grid">
+        {text_field("Rule name", f"rule_name_{index}", rule.name)}
+        <label class="field">
+          <span>Indicator type</span>
+          <select name="rule_indicator_type_{index}">
+            <option value="ip" {"selected" if rule.indicator_type == "ip" else ""}>ip</option>
+            <option value="domain" {"selected" if rule.indicator_type == "domain" else ""}>domain</option>
+          </select>
+        </label>
+        {text_field("Reference set", f"rule_reference_set_{index}", rule.reference_set)}
+        <label class="field">
+          <span>QRadar target</span>
+          <select name="rule_target_name_{index}">{target_options}</select>
+        </label>
+        {input_field("Minimum confidence", f"rule_min_confidence_{index}", rule.min_confidence, "number")}
+        {input_field("Minimum source matches", f"rule_min_source_matches_{index}", rule.min_source_matches, "number")}
+        {text_field("Reference set TTL", f"rule_time_to_live_{index}", rule.time_to_live)}
+        <label class="field">
+          <span>Timeout type</span>
+          <select name="rule_timeout_type_{index}">
+            <option value="LAST_SEEN" {"selected" if rule.timeout_type == "LAST_SEEN" else ""}>LAST_SEEN</option>
+            <option value="FIRST_SEEN" {"selected" if rule.timeout_type == "FIRST_SEEN" else ""}>FIRST_SEEN</option>
+          </select>
+        </label>
+      </div>
+      <label class="field">
+        <span>Source scope</span>
+        <select name="rule_sources_{index}" multiple size="4">{source_options}</select>
+      </label>
+    </section>"""
+
+
+def render_target_row(target: QRadarTargetConfig, index: int) -> str:
+    return f"""
+    <section class="rule-card">
+      <div class="rule-card-head">
+        <h3>{html.escape(target.name)}</h3>
+        <label class="check">
+          <input type="hidden" name="target_verify_tls_{index}_present" value="1">
+          <input type="checkbox" name="target_verify_tls_{index}" {"checked" if target.verify_tls else ""}>
+          <span>Verify TLS</span>
+        </label>
+      </div>
+      <div class="grid two">
+        {text_field("Target name", f"target_name_{index}", target.name)}
+        {text_field("QRadar base URL", f"target_base_url_{index}", target.base_url)}
+        {text_field("QRadar API version", f"target_api_version_{index}", target.api_version)}
+        {password_field("QRadar SEC token", f"target_api_token_{index}", target.api_token)}
+      </div>
+    </section>"""
+
+
 def render_source_row(config: AppConfig, name: str) -> str:
     definition = BUILTIN_SOURCES[name]
     source_config = next((item for item in config.sources if item.name == name), None)
@@ -436,17 +645,32 @@ def render_source_row(config: AppConfig, name: str) -> str:
 
 
 def render_preview(preview: PreviewResult) -> str:
+    publishable_ip = {
+        item.value
+        for items in preview.rule_matches.values()
+        for item in items
+        if item.indicator_type == "ip"
+    }
+    publishable_domain = {
+        item.value
+        for items in preview.rule_matches.values()
+        for item in items
+        if item.indicator_type == "domain"
+    }
+    rule_tables = "".join(
+        render_ioc_table(f"Rule: {rule_name}", items)
+        for rule_name, items in preview.rule_matches.items()
+    )
     return f"""
     <div class="metrics">
       <div><strong>{len(preview.unique["ip"])}</strong><span>unique IP</span></div>
-      <div><strong>{len(preview.publishable["ip"])}</strong><span>publishable IP</span></div>
+      <div><strong>{len(publishable_ip)}</strong><span>publishable IP</span></div>
       <div><strong>{len(preview.unique["domain"])}</strong><span>unique domain</span></div>
-      <div><strong>{len(preview.publishable["domain"])}</strong><span>publishable domain</span></div>
+      <div><strong>{len(publishable_domain)}</strong><span>publishable domain</span></div>
     </div>
     {render_source_counts(preview)}
     <div class="tables">
-      {render_ioc_table("Publishable IPs", preview.publishable["ip"])}
-      {render_ioc_table("Publishable Domains", preview.publishable["domain"])}
+      {rule_tables}
     </div>
     {render_errors(preview.source_errors)}
     """
@@ -714,6 +938,26 @@ input, select {
 }
 .check input { width: 16px; min-height: 16px; }
 .sources { display: grid; gap: var(--spacing-8); }
+.rule-list,
+.target-list {
+  display: grid;
+  gap: var(--spacing-12);
+}
+.rule-card {
+  border-top: 1px solid rgba(247, 247, 247, .06);
+  padding-top: var(--spacing-12);
+  display: grid;
+  gap: var(--spacing-12);
+}
+.rule-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-12);
+}
+.rule-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
 .source-row {
   display: grid;
   grid-template-columns: minmax(260px, 1fr) 72px 120px 140px;
@@ -844,7 +1088,7 @@ td { color: var(--color-ghost-white); }
   nav { grid-template-columns: repeat(5, minmax(0, 1fr)); overflow-x: auto; }
   .workspace { padding: var(--spacing-12); }
   .topbar { align-items: start; flex-direction: column; }
-  .tables, .two, .metric-grid, .metrics { grid-template-columns: 1fr; }
+  .tables, .two, .rule-grid, .metric-grid, .metrics { grid-template-columns: 1fr; }
   .source-row { grid-template-columns: 1fr 72px; }
   .settings-row { align-items: stretch; flex-direction: column; }
 }

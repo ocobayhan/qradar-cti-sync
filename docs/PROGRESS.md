@@ -19,3 +19,4 @@
 - Updated CLI with `web` command for starting the browser-based CTI feed manager.
 - Added tests for source-match filtering and web preview publishability.
 - Restyled the web UI into a dark command-center layout with sidebar navigation and separated screens for overview, sources, rules, publishing, and preview.
+- Replaced global publish thresholds with multiple publish rules that can target different reference sets, confidence bands, source scopes, IOC types, and QRadar targets.

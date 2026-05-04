@@ -2,13 +2,36 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from qradar_cti_sync.models import AppConfig
+from qradar_cti_sync.models import AggregatedIOC, AppConfig, QRadarTargetConfig
 from qradar_cti_sync.qradar import QRadarClient
 
 
 class Publisher:
     def publish(self, config: AppConfig, ip_values: list[str], domain_values: list[str]) -> tuple[int, int]:
         raise NotImplementedError
+
+    def publish_rules(
+        self,
+        config: AppConfig,
+        rule_matches: dict[str, dict[str, AggregatedIOC]],
+    ) -> tuple[int, int]:
+        ip_values = sorted(
+            {
+                value
+                for rule in config.publish_rules
+                if rule.enabled and rule.indicator_type == "ip"
+                for value in rule_matches.get(rule.name, {})
+            }
+        )
+        domain_values = sorted(
+            {
+                value
+                for rule in config.publish_rules
+                if rule.enabled and rule.indicator_type == "domain"
+                for value in rule_matches.get(rule.name, {})
+            }
+        )
+        return self.publish(config, ip_values, domain_values)
 
 
 class QRadarPublisher(Publisher):
@@ -36,6 +59,93 @@ class QRadarPublisher(Publisher):
         )
         return published_ip_count, published_domain_count
 
+    def publish_rules(
+        self,
+        config: AppConfig,
+        rule_matches: dict[str, dict[str, AggregatedIOC]],
+    ) -> tuple[int, int]:
+        # Single-client mode remains for CLI compatibility with the legacy qradar config.
+        published_ip_count = 0
+        published_domain_count = 0
+        for rule in config.publish_rules:
+            if not rule.enabled:
+                continue
+            values = sorted(rule_matches.get(rule.name, {}))
+            if not values:
+                continue
+            element_type = "IP" if rule.indicator_type == "ip" else "ALN"
+            self.client.ensure_reference_set(
+                rule.reference_set,
+                element_type=element_type,
+                time_to_live=rule.time_to_live,
+                timeout_type=rule.timeout_type,
+            )
+            count = self.client.add_values(rule.reference_set, values, "qradar-cti-sync")
+            if rule.indicator_type == "ip":
+                published_ip_count += count
+            else:
+                published_domain_count += count
+        return published_ip_count, published_domain_count
+
+
+class MultiQRadarPublisher(Publisher):
+    def __init__(self, clients: dict[str, QRadarClient]) -> None:
+        self.clients = clients
+
+    @classmethod
+    def from_config(cls, config: AppConfig) -> "MultiQRadarPublisher":
+        clients = {}
+        targets = config.qradar_targets or [
+            QRadarTargetConfig(
+                name="primary",
+                base_url=config.qradar.base_url,
+                api_token=config.qradar.api_token,
+                api_version=config.qradar.api_version,
+                verify_tls=config.qradar.verify_tls,
+            )
+        ]
+        for target in targets:
+            clients[target.name] = QRadarClient(
+                base_url=target.base_url,
+                api_token=target.api_token,
+                api_version=target.api_version,
+                verify_tls=target.verify_tls,
+            )
+        return cls(clients)
+
+    def publish(self, config: AppConfig, ip_values: list[str], domain_values: list[str]) -> tuple[int, int]:
+        return QRadarPublisher(next(iter(self.clients.values()))).publish(config, ip_values, domain_values)
+
+    def publish_rules(
+        self,
+        config: AppConfig,
+        rule_matches: dict[str, dict[str, AggregatedIOC]],
+    ) -> tuple[int, int]:
+        published_ip_count = 0
+        published_domain_count = 0
+        for rule in config.publish_rules:
+            if not rule.enabled:
+                continue
+            client = self.clients.get(rule.target_name)
+            if client is None:
+                raise ValueError(f"Publish rule target not found: {rule.target_name}")
+            values = sorted(rule_matches.get(rule.name, {}))
+            if not values:
+                continue
+            element_type = "IP" if rule.indicator_type == "ip" else "ALN"
+            client.ensure_reference_set(
+                rule.reference_set,
+                element_type=element_type,
+                time_to_live=rule.time_to_live,
+                timeout_type=rule.timeout_type,
+            )
+            count = client.add_values(rule.reference_set, values, "qradar-cti-sync")
+            if rule.indicator_type == "ip":
+                published_ip_count += count
+            else:
+                published_domain_count += count
+        return published_ip_count, published_domain_count
+
 
 class FilePublisher(Publisher):
     def publish(self, config: AppConfig, ip_values: list[str], domain_values: list[str]) -> tuple[int, int]:
@@ -49,3 +159,27 @@ class FilePublisher(Publisher):
         lines.append("")
         output_path.write_text("\n".join(lines), encoding="utf-8")
         return len(ip_values), len(domain_values)
+
+    def publish_rules(
+        self,
+        config: AppConfig,
+        rule_matches: dict[str, dict[str, AggregatedIOC]],
+    ) -> tuple[int, int]:
+        output_path = Path(config.file_output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        lines: list[str] = []
+        published_ip_count = 0
+        published_domain_count = 0
+        for rule in config.publish_rules:
+            if not rule.enabled:
+                continue
+            values = sorted(rule_matches.get(rule.name, {}))
+            lines.append(f"[{rule.name} -> {rule.target_name}/{rule.reference_set}]")
+            lines.extend(values)
+            lines.append("")
+            if rule.indicator_type == "ip":
+                published_ip_count += len(values)
+            else:
+                published_domain_count += len(values)
+        output_path.write_text("\n".join(lines), encoding="utf-8")
+        return published_ip_count, published_domain_count

@@ -7,9 +7,9 @@ import shutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from qradar_cti_sync.models import AppConfig, IOCRecord, QRadarConfig, SourceConfig
+from qradar_cti_sync.models import AppConfig, IOCRecord, PublishRule, QRadarConfig, SourceConfig
 from qradar_cti_sync.publisher import FilePublisher
-from qradar_cti_sync.sync import aggregate_records, filter_by_source_matches, run_sync_cycle
+from qradar_cti_sync.sync import aggregate_records, evaluate_publish_rule, filter_by_source_matches, run_sync_cycle
 
 
 class FakeSourceClient:
@@ -67,6 +67,24 @@ class SyncTests(unittest.TestCase):
         filtered = filter_by_source_matches(aggregated, ip_min_source_matches=2, domain_min_source_matches=1)
         self.assertEqual(list(filtered["ip"]), ["8.8.8.8"])
         self.assertEqual(list(filtered["domain"]), ["example.com"])
+
+    def test_evaluate_publish_rule_can_scope_to_specific_source(self) -> None:
+        records = [
+            IOCRecord("8.8.8.8", "ip", "trusted", 80, "8.8.8.8"),
+            IOCRecord("1.1.1.1", "ip", "noisy", 90, "1.1.1.1"),
+        ]
+        matches = evaluate_publish_rule(
+            records,
+            PublishRule(
+                name="trusted-only",
+                indicator_type="ip",
+                reference_set="TRUSTED_IPS",
+                min_confidence=70,
+                min_source_matches=1,
+                source_names=["trusted"],
+            ),
+        )
+        self.assertEqual(list(matches), ["8.8.8.8"])
 
     def test_run_sync_cycle_writes_to_expected_reference_sets(self) -> None:
         temp_dir = Path(__file__).resolve().parents[1] / "tests" / ".tmp_state"
@@ -129,9 +147,9 @@ class SyncTests(unittest.TestCase):
             shutil.rmtree(temp_dir, ignore_errors=True)
         self.assertEqual(result["published_ip_count"], 1)
         self.assertEqual(result["published_domain_count"], 1)
-        self.assertIn("[ip]", content)
+        self.assertIn("[Default IP -> primary/CTI_IP_IOCS]", content)
         self.assertIn("8.8.8.8", content)
-        self.assertIn("[domain]", content)
+        self.assertIn("[Default Domain -> primary/CTI_DOMAIN_IOCS]", content)
         self.assertIn("example.com", content)
 
 

@@ -5,7 +5,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from qradar_cti_sync.models import AggregatedIOC, AppConfig, IOCRecord
+from qradar_cti_sync.models import AggregatedIOC, AppConfig, IOCRecord, PublishRule
 from qradar_cti_sync.publisher import Publisher
 from qradar_cti_sync.sources import SourceClient
 
@@ -45,6 +45,32 @@ def filter_by_source_matches(
         }
         for indicator_type, bucket in aggregated.items()
     }
+
+
+def evaluate_publish_rule(records: list[IOCRecord], rule: PublishRule) -> dict[str, AggregatedIOC]:
+    if not rule.enabled:
+        return {}
+    selected_sources = set(rule.source_names)
+    scoped_records = [
+        record
+        for record in records
+        if record.indicator_type == rule.indicator_type
+        and record.confidence >= rule.min_confidence
+        and (not selected_sources or record.source in selected_sources)
+    ]
+    aggregated = aggregate_records(scoped_records, rule.min_confidence)
+    return {
+        value: item
+        for value, item in aggregated[rule.indicator_type].items()
+        if len(item.sources) >= max(1, rule.min_source_matches)
+    }
+
+
+def evaluate_publish_rules(
+    records: list[IOCRecord],
+    rules: list[PublishRule],
+) -> dict[str, dict[str, AggregatedIOC]]:
+    return {rule.name: evaluate_publish_rule(records, rule) for rule in rules if rule.enabled}
 
 
 def write_state(state_path: Path, payload: dict) -> None:
@@ -92,24 +118,37 @@ def run_sync_cycle(
         source_last_success_epoch[source_config.name] = now
 
     aggregated = aggregate_records(all_records, config.min_confidence)
-    publishable = filter_by_source_matches(
-        aggregated,
-        config.ip_min_source_matches,
-        config.domain_min_source_matches,
-    )
+    rule_matches = evaluate_publish_rules(all_records, config.publish_rules)
     ip_values = sorted(aggregated["ip"])
     domain_values = sorted(aggregated["domain"])
-    publishable_ip_values = sorted(publishable["ip"])
-    publishable_domain_values = sorted(publishable["domain"])
+    publishable_ip_values = sorted(
+        {
+            value
+            for rule in config.publish_rules
+            if rule.enabled and rule.indicator_type == "ip"
+            for value in rule_matches.get(rule.name, {})
+        }
+    )
+    publishable_domain_values = sorted(
+        {
+            value
+            for rule in config.publish_rules
+            if rule.enabled and rule.indicator_type == "domain"
+            for value in rule_matches.get(rule.name, {})
+        }
+    )
 
     published_ip_count = 0
     published_domain_count = 0
     if publisher and not dry_run:
-        published_ip_count, published_domain_count = publisher.publish(
-            config,
-            publishable_ip_values,
-            publishable_domain_values,
-        )
+        if hasattr(publisher, "publish_rules"):
+            published_ip_count, published_domain_count = publisher.publish_rules(config, rule_matches)
+        else:
+            published_ip_count, published_domain_count = publisher.publish(
+                config,
+                publishable_ip_values,
+                publishable_domain_values,
+            )
 
     state_payload = {
         "last_run_epoch": now,
@@ -123,6 +162,11 @@ def run_sync_cycle(
         "unique_domain_count": len(domain_values),
         "publishable_ip_count": len(publishable_ip_values),
         "publishable_domain_count": len(publishable_domain_values),
+        "publish_rule_counts": {
+            rule.name: len(rule_matches.get(rule.name, {}))
+            for rule in config.publish_rules
+            if rule.enabled
+        },
         "ip_min_source_matches": config.ip_min_source_matches,
         "domain_min_source_matches": config.domain_min_source_matches,
         "dry_run": dry_run,

@@ -8,7 +8,8 @@ QRadar CTI Sync is a Python application that collects IOC data from selected thr
 - Local web UI for feed selection, IOC preview, and publish threshold tuning
 - Built-in support for common open CTI feeds
 - IOC normalization, deduplication, and basic confidence scoring
-- Separate IP and domain thresholds for minimum source matches before publishing
+- Multiple publish rules for source-specific routing, confidence bands, and separate IP/domain reference sets
+- Multiple QRadar targets, selected per publish rule
 - Automatic reference set creation for IP and domain sets
 - Optional local file output for testing without QRadar
 - Stateful sync loop with dry-run support
@@ -43,7 +44,7 @@ Open `http://127.0.0.1:8080` after starting the web UI. Use Preview feeds to col
 - Reference sets are created with `POST /reference_data/sets`.
 - Indicators are added with `POST /reference_data/sets/{name}`.
 - For offline or pre-QRadar testing, set `publish_mode` to `file` and review the generated text file.
-- `ip_min_source_matches` and `domain_min_source_matches` control how many selected feeds must contain the same indicator before it is publishable.
+- `publish_rules` control which indicators become publishable. Each rule can define IOC type, reference set, QRadar target, minimum confidence, minimum source matches, and optional source scope.
 - IBM documents the required create parameters (`name`, `element_type`, optional TTL settings) and set updates via the REST API documentation and admin guides:
   - https://www.ibm.com/docs/SS42VS_7.4/com.ibm.qradar.doc/t_qradar_adm_create_ref_data_collection_api.html
   - https://www.ibm.com/docs/sv/SS42VS_7.4/com.ibm.qradar.doc/t_qradar_ug_assets_using_restful_api.html

@@ -39,6 +39,53 @@
       "interval_seconds": 1800
     }
   ],
+  "qradar_targets": [
+    {
+      "name": "primary",
+      "base_url": "https://qradar.example.local",
+      "api_token": "REPLACE_ME",
+      "api_version": "16.0",
+      "verify_tls": true
+    }
+  ],
+  "publish_rules": [
+    {
+      "name": "High confidence IP",
+      "indicator_type": "ip",
+      "reference_set": "CTI_IP_IOCS_HIGH",
+      "target_name": "primary",
+      "enabled": true,
+      "min_confidence": 80,
+      "min_source_matches": 2,
+      "source_names": [],
+      "time_to_live": "7 days",
+      "timeout_type": "LAST_SEEN"
+    },
+    {
+      "name": "Medium confidence IP",
+      "indicator_type": "ip",
+      "reference_set": "CTI_IP_IOCS_MEDIUM",
+      "target_name": "primary",
+      "enabled": true,
+      "min_confidence": 60,
+      "min_source_matches": 1,
+      "source_names": ["abuse_ch_feodo_ip_blocklist"],
+      "time_to_live": "7 days",
+      "timeout_type": "LAST_SEEN"
+    },
+    {
+      "name": "High confidence Domain",
+      "indicator_type": "domain",
+      "reference_set": "CTI_DOMAIN_IOCS_HIGH",
+      "target_name": "primary",
+      "enabled": true,
+      "min_confidence": 80,
+      "min_source_matches": 2,
+      "source_names": [],
+      "time_to_live": "7 days",
+      "timeout_type": "LAST_SEEN"
+    }
+  ],
   "poll_interval_seconds": 900,
   "output_dir": "state",
   "min_confidence": 60,
