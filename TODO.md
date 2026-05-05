@@ -5,3 +5,5 @@
 - [x] Add automated tests
 - [x] Add reference-set-first web management view
 - [x] Add manual deletion for managed reference set values
+- [x] Add tabbed reference set rule management
+- [x] Add reference set search and manual refresh controls

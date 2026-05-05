@@ -14,7 +14,12 @@
 - Support separate reference sets for different confidence bands, such as medium-confidence and high-confidence IP/domain lists.
 - Show managed reference sets as first-class objects with their IOC type, target QRadar, confidence band, source-match requirement, and feed scope.
 - Show current values in each managed reference set.
+- Read managed reference set contents from QRadar in QRadar publish mode, with an explicit manual refresh action.
+- Auto-refresh the open reference set view at a configurable interval, defaulting to 30 minutes.
+- Allow operators to search/filter visible reference set values by IP, domain, or source.
 - Allow operators to manually delete individual values from managed reference sets.
+- Allow operators to create, edit, disable, and delete publish rules from the web interface.
+- Require a reference set name when creating a new publish rule so the set is named before first publish.
 - Support multiple QRadar targets so the same application can publish selected rule outputs to different QRadar instances.
 - Show unique and publishable indicator counts before QRadar synchronization.
 - Write IP indicators into a configurable QRadar IP reference set.
@@ -25,6 +30,7 @@
 - Allow web-driven file publishing so CTI selection rules can be validated before QRadar access exists.
 - Persist configuration and last run metadata locally.
 - Allow each configured source to have its own refresh interval.
+- Default scheduled feed synchronization to 600 seconds while allowing the operator to tune it.
 
 ## Non-Functional
 

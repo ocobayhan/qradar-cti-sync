@@ -16,7 +16,7 @@ from qradar_cti_sync.models import (
     QRadarTargetConfig,
     SourceConfig,
 )
-from qradar_cti_sync.publisher import FilePublisher
+from qradar_cti_sync.publisher import FilePublisher, MultiQRadarPublisher
 from qradar_cti_sync.qradar import QRadarClient
 from qradar_cti_sync.sources import BUILTIN_SOURCES, SourceClient
 from qradar_cti_sync.sync import aggregate_records, evaluate_publish_rules
@@ -86,13 +86,14 @@ def default_config() -> AppConfig:
                 min_source_matches=2,
             ),
         ],
-        poll_interval_seconds=3600,
+        poll_interval_seconds=600,
         output_dir="state",
         min_confidence=60,
         ip_min_source_matches=1,
         domain_min_source_matches=1,
         publish_mode="file",
         file_output_path="state/published_iocs.txt",
+        reference_refresh_interval_seconds=1800,
     )
 
 
@@ -312,6 +313,11 @@ def config_from_form(form: dict[str, list[str]], current: AppConfig) -> AppConfi
         ),
         publish_mode=_str_value(form, "publish_mode", current.publish_mode),
         file_output_path=_str_value(form, "file_output_path", current.file_output_path),
+        reference_refresh_interval_seconds=_int_value(
+            form,
+            "reference_refresh_interval_seconds",
+            current.reference_refresh_interval_seconds,
+        ),
     )
 
 
@@ -382,6 +388,102 @@ def rules_from_form(form: dict[str, list[str]], current: AppConfig) -> list[Publ
     return rules or current.publish_rules
 
 
+def apply_rule_action(form: dict[str, list[str]], config: AppConfig) -> AppConfig:
+    action = form.get("action", [""])[0]
+    rules = list(config.publish_rules)
+    if action == "add_rule":
+        reference_set = _str_value(form, "new_reference_set", "").strip()
+        if not reference_set:
+            return config
+        rules.append(
+            PublishRule(
+                name=_str_value(form, "new_rule_name", reference_set).strip(),
+                indicator_type=_choice_value(form, "new_indicator_type", {"ip", "domain"}, "ip"),
+                reference_set=reference_set,
+                target_name=_str_value(
+                    form,
+                    "new_target_name",
+                    config.qradar_targets[0].name if config.qradar_targets else "primary",
+                ),
+                enabled=True,
+                min_confidence=_int_value(form, "new_min_confidence", 80),
+                min_source_matches=_int_value(form, "new_min_source_matches", 1),
+            )
+        )
+    elif action == "delete_rule":
+        index = _zero_based_index(form, "rule_index", len(rules))
+        if index is not None:
+            rules.pop(index)
+    elif action == "save_rule":
+        index = _zero_based_index(form, "rule_index", len(rules))
+        if index is not None:
+            rules[index] = PublishRule(
+                name=_str_value(form, "rule_name", rules[index].name),
+                indicator_type=_choice_value(form, "rule_indicator_type", {"ip", "domain"}, rules[index].indicator_type),
+                reference_set=_str_value(form, "rule_reference_set", rules[index].reference_set),
+                target_name=_str_value(form, "rule_target_name", rules[index].target_name),
+                enabled=_bool_value(form, "rule_enabled", rules[index].enabled),
+                min_confidence=_int_value(form, "rule_min_confidence", rules[index].min_confidence),
+                min_source_matches=_int_value(form, "rule_min_source_matches", rules[index].min_source_matches),
+                source_names=form.get("rule_sources", []),
+                time_to_live=_str_value(form, "rule_time_to_live", rules[index].time_to_live),
+                timeout_type=_choice_value(
+                    form,
+                    "rule_timeout_type",
+                    {"LAST_SEEN", "FIRST_SEEN"},
+                    rules[index].timeout_type,
+                ),
+            )
+    else:
+        return config
+
+    return AppConfig(
+        qradar=config.qradar,
+        sources=config.sources,
+        qradar_targets=config.qradar_targets,
+        publish_rules=rules,
+        poll_interval_seconds=config.poll_interval_seconds,
+        output_dir=config.output_dir,
+        min_confidence=config.min_confidence,
+        ip_min_source_matches=config.ip_min_source_matches,
+        domain_min_source_matches=config.domain_min_source_matches,
+        publish_mode=config.publish_mode,
+        file_output_path=config.file_output_path,
+        reference_refresh_interval_seconds=config.reference_refresh_interval_seconds,
+    )
+
+
+def _zero_based_index(form: dict[str, list[str]], name: str, item_count: int) -> int | None:
+    try:
+        index = int(form.get(name, [""])[0])
+    except ValueError:
+        return None
+    if 0 <= index < item_count:
+        return index
+    return None
+
+
+def _safe_int(value: str, default: int) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def rule_action_message(action: str) -> str:
+    return {
+        "add_rule": "Reference set rule created",
+        "delete_rule": "Reference set rule deleted",
+        "save_rule": "Reference set rule saved",
+    }.get(action, "Rule configuration updated")
+
+
+def refresh_message(config: AppConfig, rule: PublishRule) -> str:
+    if config.publish_mode == "qradar":
+        return f"Refreshed {rule.reference_set} from QRadar"
+    return f"Refreshed {rule.reference_set} from local file output"
+
+
 def _str_value(form: dict[str, list[str]], name: str, default: str) -> str:
     value = form.get(name, [default])[0].strip()
     return value or default
@@ -425,6 +527,8 @@ class WebHandler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         tab = query.get("tab", ["overview"])[0]
         selected_set = query.get("set", [""])[0]
+        selected_rule = query.get("rule", ["0"])[0]
+        search = query.get("q", [""])[0]
         config = load_or_default_config(self.app_config_path)
         reference_content = None
         if tab == "sets":
@@ -432,7 +536,15 @@ class WebHandler(BaseHTTPRequestHandler):
                 config,
                 selected_reference_rule(config, selected_set or None),
             )
-        self._send_html(render_page(config, tab=tab, reference_content=reference_content))
+        self._send_html(
+            render_page(
+                config,
+                tab=tab,
+                reference_content=reference_content,
+                selected_rule_index=_safe_int(selected_rule, 0),
+                reference_search=search,
+            )
+        )
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
@@ -441,35 +553,56 @@ class WebHandler(BaseHTTPRequestHandler):
         config = config_from_form(form, current)
         action = form.get("action", ["preview"])[0]
         tab = form.get("tab", ["overview"])[0]
+        selected_rule_index = _safe_int(form.get("rule_index", ["0"])[0], 0)
+        reference_search = _str_value(form, "reference_search", "")
 
         message = ""
         preview: PreviewResult | None = None
         reference_content: ReferenceSetContent | None = None
-        if action in {"save", "preview", "publish_file"}:
+        if action in {"add_rule", "delete_rule", "save_rule"}:
+            config = apply_rule_action(form, config)
+            save_config(config, self.app_config_path)
+            message = rule_action_message(action)
+            tab = "rules"
+            if action == "delete_rule":
+                selected_rule_index = max(0, min(selected_rule_index, len(config.publish_rules) - 1))
+            elif action == "add_rule":
+                selected_rule_index = max(0, len(config.publish_rules) - 1)
+        if action in {"save", "preview", "publish_file", "publish_qradar"}:
             save_config(config, self.app_config_path)
             message = f"Configuration saved to {self.app_config_path}"
-        if action in {"preview", "publish_file"}:
+        if action in {"preview", "publish_file", "publish_qradar"}:
             preview = collect_preview(config, SourceClient(verify_tls=config.qradar.verify_tls))
-        if action == "publish_file" and preview:
+        if action in {"publish_file", "publish_qradar"} and preview:
             rule_matches = {
                 rule_name: {item.value: item for item in items}
                 for rule_name, items in preview.rule_matches.items()
             }
-            ip_count, domain_count = FilePublisher().publish_rules(config, rule_matches)
-            message = f"Published {ip_count} IP and {domain_count} domain indicators to {config.file_output_path}"
-        if action == "delete_reference_value":
+            try:
+                if action == "publish_qradar":
+                    ip_count, domain_count = MultiQRadarPublisher.from_config(config).publish_rules(config, rule_matches)
+                    message = f"Published {ip_count} IP and {domain_count} domain indicators to QRadar"
+                else:
+                    ip_count, domain_count = FilePublisher().publish_rules(config, rule_matches)
+                    message = f"Published {ip_count} IP and {domain_count} domain indicators to {config.file_output_path}"
+            except Exception as exc:
+                message = str(exc)
+        if action in {"delete_reference_value", "refresh_reference_set"}:
             reference_set = _str_value(form, "reference_set", "")
             value = _str_value(form, "reference_value", "")
             rule = selected_reference_rule(config, reference_set)
-            if rule and value:
+            if action == "delete_reference_value" and rule and value:
                 try:
                     message = delete_reference_value(config, rule, value)
                 except Exception as exc:
                     message = str(exc)
+            elif action == "refresh_reference_set" and rule:
+                message = refresh_message(config, rule)
+            if rule:
                 reference_content = load_reference_set_content(config, rule)
             tab = "sets"
 
-        if action in {"preview", "publish_file"}:
+        if action in {"preview", "publish_file", "publish_qradar"}:
             tab = "preview"
         if tab == "sets" and reference_content is None:
             reference_content = load_reference_set_content(
@@ -484,6 +617,8 @@ class WebHandler(BaseHTTPRequestHandler):
                 message=message,
                 tab=tab,
                 reference_content=reference_content,
+                selected_rule_index=selected_rule_index,
+                reference_search=reference_search,
             )
         )
 
@@ -505,15 +640,29 @@ def render_page(
     reference_content: ReferenceSetContent | None = None,
     message: str = "",
     tab: str = "overview",
+    selected_rule_index: int = 0,
+    reference_search: str = "",
 ) -> str:
     tabs = {"overview", "sets", "rules", "sources", "publishing", "preview"}
     active_tab = tab if tab in tabs else "overview"
-    active_panel = render_active_panel(config, preview, reference_content, active_tab)
+    active_panel = render_active_panel(
+        config,
+        preview,
+        reference_content,
+        active_tab,
+        selected_rule_index,
+        reference_search,
+    )
+    auto_refresh = ""
+    if active_tab == "sets":
+        auto_refresh = f"""
+  <meta http-equiv="refresh" content="{config.reference_refresh_interval_seconds}">"""
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  {auto_refresh}
   <title>QRadar CTI Sync</title>
   <style>{CSS}</style>
 </head>
@@ -561,13 +710,15 @@ def render_active_panel(
     preview: PreviewResult | None,
     reference_content: ReferenceSetContent | None,
     tab: str,
+    selected_rule_index: int,
+    reference_search: str,
 ) -> str:
     if tab == "sets":
-        return render_reference_sets_panel(config, reference_content)
+        return render_reference_sets_panel(config, reference_content, reference_search)
     if tab == "sources":
         return render_sources_panel(config)
     if tab == "rules":
-        return render_rules_panel(config)
+        return render_rules_panel(config, selected_rule_index)
     if tab == "publishing":
         return render_publishing_panel(config)
     if tab == "preview":
@@ -643,13 +794,17 @@ def render_reference_set_summary(rule: PublishRule) -> str:
     </a>"""
 
 
-def render_reference_sets_panel(config: AppConfig, content: ReferenceSetContent | None) -> str:
+def render_reference_sets_panel(
+    config: AppConfig,
+    content: ReferenceSetContent | None,
+    search: str,
+) -> str:
     selected_name = content.rule.reference_set if content else ""
     cards = "".join(
         render_reference_set_card(rule, selected_name)
         for rule in managed_reference_rules(config)
     )
-    detail = render_reference_set_detail(content)
+    detail = render_reference_set_detail(config, content, search)
     return f"""
     <section class="set-layout">
       <div class="panel-stack">
@@ -658,6 +813,7 @@ def render_reference_sets_panel(config: AppConfig, content: ReferenceSetContent 
             <h2>Managed reference sets</h2>
             <a class="inline-action" href="/?tab=rules">Edit rules</a>
           </div>
+          <p class="panel-note">QRadar mode reads the live reference set from QRadar. File mode reads the local publish file. This page auto-refreshes every {config.reference_refresh_interval_seconds} seconds.</p>
           <div class="set-list">{cards or "<p class=\"muted\">Create and enable a rule to manage a reference set.</p>"}</div>
         </section>
       </div>
@@ -684,28 +840,42 @@ def render_reference_set_card(rule: PublishRule, selected_name: str) -> str:
     </a>"""
 
 
-def render_reference_set_detail(content: ReferenceSetContent | None) -> str:
+def render_reference_set_detail(
+    config: AppConfig,
+    content: ReferenceSetContent | None,
+    search: str,
+) -> str:
     if content is None:
         return """
         <section class="panel">
           <div class="panel-head"><h2>Reference set contents</h2></div>
           <p class="muted">Select a managed reference set to inspect its current values.</p>
         </section>"""
-    rows = "".join(render_reference_value_row(content.rule.reference_set, row) for row in content.rows[:200])
+    visible_rows = filter_reference_rows(content.rows, search)
+    rows = "".join(render_reference_value_row(content.rule.reference_set, row, search) for row in visible_rows[:200])
     if not rows:
         rows = "<tr><td colspan=\"5\" class=\"muted\">No values found in this reference set.</td></tr>"
     error = f"<p class=\"error-text\">{html.escape(content.error)}</p>" if content.error else ""
     visible_note = ""
-    if content.total_count > len(content.rows):
-        visible_note = f"<p class=\"muted\">Showing {len(content.rows)} of {content.total_count} values.</p>"
+    if content.total_count > len(visible_rows):
+        visible_note = f"<p class=\"muted\">Showing {min(len(visible_rows), 200)} of {content.total_count} values. Search filters the loaded values.</p>"
+    mode_label = "QRadar live" if config.publish_mode == "qradar" else "Local file"
     return f"""
     <section class="panel">
       <div class="panel-head">
         <div>
           <h2>{html.escape(content.rule.reference_set)}</h2>
-          <p class="panel-subtitle">{html.escape(content.rule.name)} - {html.escape(content.source)}</p>
+          <p class="panel-subtitle">{html.escape(content.rule.name)} - {html.escape(mode_label)} - {html.escape(content.source)}</p>
         </div>
-        <a class="inline-action" href="/?tab=preview">Preview publish output</a>
+        <div class="button-row">
+          <form method="post" class="inline-form">
+            <input type="hidden" name="tab" value="sets">
+            <input type="hidden" name="action" value="refresh_reference_set">
+            <input type="hidden" name="reference_set" value="{html.escape(content.rule.reference_set)}">
+            <button type="submit" class="ghost-button">Refresh now</button>
+          </form>
+          <a class="inline-action" href="/?tab=preview">Preview publish output</a>
+        </div>
       </div>
       <div class="metrics compact-metrics">
         <div><strong>{content.total_count}</strong><span>current values</span></div>
@@ -713,6 +883,15 @@ def render_reference_set_detail(content: ReferenceSetContent | None) -> str:
         <div><strong>{content.rule.min_confidence}+</strong><span>confidence</span></div>
         <div><strong>{content.rule.min_source_matches}+</strong><span>source matches</span></div>
       </div>
+      <form method="get" class="search-row">
+        <input type="hidden" name="tab" value="sets">
+        <input type="hidden" name="set" value="{html.escape(content.rule.reference_set)}">
+        <label class="field">
+          <span>Search indicators</span>
+          <input type="search" name="q" value="{html.escape(search)}" placeholder="Filter IP, domain, or source">
+        </label>
+        <button type="submit">Search</button>
+      </form>
       {error}
       {visible_note}
       <table>
@@ -722,7 +901,18 @@ def render_reference_set_detail(content: ReferenceSetContent | None) -> str:
     </section>"""
 
 
-def render_reference_value_row(reference_set: str, row: ReferenceSetRow) -> str:
+def filter_reference_rows(rows: list[ReferenceSetRow], search: str) -> list[ReferenceSetRow]:
+    needle = search.strip().lower()
+    if not needle:
+        return rows
+    return [
+        row
+        for row in rows
+        if needle in row.value.lower() or needle in row.source.lower()
+    ]
+
+
+def render_reference_value_row(reference_set: str, row: ReferenceSetRow, search: str) -> str:
     return f"""
     <tr>
       <td>{html.escape(row.value)}</td>
@@ -735,6 +925,7 @@ def render_reference_value_row(reference_set: str, row: ReferenceSetRow) -> str:
           <input type="hidden" name="action" value="delete_reference_value">
           <input type="hidden" name="reference_set" value="{html.escape(reference_set)}">
           <input type="hidden" name="reference_value" value="{html.escape(row.value)}">
+          <input type="hidden" name="reference_search" value="{html.escape(search)}">
           <button type="submit" class="danger-button">Delete</button>
         </form>
       </td>
@@ -765,30 +956,155 @@ def render_sources_panel(config: AppConfig) -> str:
     </form>"""
 
 
-def render_rules_panel(config: AppConfig) -> str:
-    rule_rows = "\n".join(render_rule_row(config, rule, index) for index, rule in enumerate(config.publish_rules))
+def render_rules_panel(config: AppConfig, selected_rule_index: int) -> str:
+    if config.publish_rules:
+        selected_rule_index = max(0, min(selected_rule_index, len(config.publish_rules) - 1))
+    rule_tabs = "\n".join(
+        render_rule_tab(rule, index, selected_rule_index)
+        for index, rule in enumerate(config.publish_rules)
+    )
+    editor = render_selected_rule_editor(config, selected_rule_index)
+    new_rule = render_new_rule_panel(config)
     return f"""
-    <form method="post" class="panel-stack">
-      <input type="hidden" name="tab" value="rules">
-      <input type="hidden" name="rules_present" value="1">
-      <input type="hidden" name="rule_count" value="{len(config.publish_rules)}">
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Reference set creation rules</h2>
-          <div class="button-row">
-            <button type="submit" name="action" value="save">Save rules</button>
-            <button type="submit" name="add_rule" value="1" class="ghost-button">Add rule</button>
-          </div>
-        </div>
-        <div class="rule-list">{rule_rows}</div>
-      </section>
+    <section class="rules-layout">
       <section class="panel compact">
-        <div class="panel-head"><h2>Preview and scheduler baseline</h2></div>
+        <div class="panel-head"><h2>Reference set rules</h2></div>
+        <p class="panel-note">Each rule owns one reference set. Create the reference set name here before the first push to QRadar.</p>
+        <div class="rule-tabs">{rule_tabs or "<p class=\"muted\">No rules yet.</p>"}</div>
+        {new_rule}
+      </section>
+      <div class="panel-stack">
+        {editor}
+      <form method="post" class="panel compact">
+        <input type="hidden" name="tab" value="rules">
+        <div class="panel-head"><h2>Scheduler baseline</h2></div>
         <div class="grid two">
           {input_field("Global preview confidence floor", "min_confidence", config.min_confidence, "number")}
-          {input_field("Poll interval seconds", "poll_interval_seconds", config.poll_interval_seconds, "number")}
+          {input_field("Feed update interval seconds", "poll_interval_seconds", config.poll_interval_seconds, "number")}
+          {input_field("QRadar reference refresh seconds", "reference_refresh_interval_seconds", config.reference_refresh_interval_seconds, "number")}
         </div>
-      </section>
+        <div class="button-row form-actions">
+          <button type="submit" name="action" value="save">Save scheduler</button>
+        </div>
+      </form>
+      </div>
+    </section>"""
+
+
+def render_rule_tab(rule: PublishRule, index: int, selected_rule_index: int) -> str:
+    active = "active" if index == selected_rule_index else ""
+    enabled = "On" if rule.enabled else "Off"
+    return f"""
+    <a class="rule-tab {active}" href="/?tab=rules&amp;rule={index}">
+      <span class="set-type">{html.escape(rule.indicator_type.upper())}</span>
+      <div>
+        <strong>{html.escape(rule.reference_set)}</strong>
+        <span>{html.escape(confidence_label(rule.min_confidence))} - {enabled}</span>
+      </div>
+    </a>"""
+
+
+def render_selected_rule_editor(config: AppConfig, selected_rule_index: int) -> str:
+    if not config.publish_rules:
+        return """
+        <section class="panel">
+          <div class="panel-head"><h2>No rule selected</h2></div>
+          <p class="muted">Create a reference set rule to start managing QRadar reference sets.</p>
+        </section>"""
+    selected_rule_index = max(0, min(selected_rule_index, len(config.publish_rules) - 1))
+    rule = config.publish_rules[selected_rule_index]
+    target_options = "".join(
+        f"<option value=\"{html.escape(target.name)}\" {'selected' if target.name == rule.target_name else ''}>"
+        f"{html.escape(target.name)}</option>"
+        for target in config.qradar_targets
+    )
+    source_options = "".join(
+        f"<option value=\"{html.escape(name)}\" {'selected' if name in rule.source_names else ''}>"
+        f"{html.escape(name)}</option>"
+        for name in BUILTIN_SOURCES
+    )
+    return f"""
+    <form method="post" class="panel">
+      <input type="hidden" name="tab" value="rules">
+      <input type="hidden" name="rule_index" value="{selected_rule_index}">
+      <div class="panel-head">
+        <div>
+          <h2>{html.escape(rule.reference_set)}</h2>
+          <p class="panel-subtitle">{html.escape(rule.name)} - {html.escape(confidence_label(rule.min_confidence))}</p>
+        </div>
+        <label class="check">
+          <input type="hidden" name="rule_enabled_present" value="1">
+          <input type="checkbox" name="rule_enabled" {"checked" if rule.enabled else ""}>
+          <span>Manage this set</span>
+        </label>
+      </div>
+      <div class="rule-section-label">Reference set identity</div>
+      <div class="grid rule-grid identity-grid">
+        {text_field("Rule display name", "rule_name", rule.name)}
+        {text_field("Reference set name", "rule_reference_set", rule.reference_set)}
+        <label class="field">
+          <span>Target QRadar</span>
+          <select name="rule_target_name">{target_options}</select>
+        </label>
+        <label class="field">
+          <span>IOC type</span>
+          <select name="rule_indicator_type">
+            <option value="ip" {"selected" if rule.indicator_type == "ip" else ""}>IP reference set</option>
+            <option value="domain" {"selected" if rule.indicator_type == "domain" else ""}>Domain reference set</option>
+          </select>
+        </label>
+      </div>
+      <div class="rule-section-label">Publish conditions</div>
+      <div class="grid rule-grid">
+        {input_field("Minimum confidence", "rule_min_confidence", rule.min_confidence, "number")}
+        {input_field("Minimum source matches", "rule_min_source_matches", rule.min_source_matches, "number")}
+        {text_field("Reference set TTL", "rule_time_to_live", rule.time_to_live)}
+        <label class="field">
+          <span>Timeout type</span>
+          <select name="rule_timeout_type">
+            <option value="LAST_SEEN" {"selected" if rule.timeout_type == "LAST_SEEN" else ""}>LAST_SEEN</option>
+            <option value="FIRST_SEEN" {"selected" if rule.timeout_type == "FIRST_SEEN" else ""}>FIRST_SEEN</option>
+          </select>
+        </label>
+      </div>
+      <label class="field">
+        <span>Feed scope for this reference set</span>
+        <select name="rule_sources" multiple size="5">{source_options}</select>
+      </label>
+      <div class="button-row form-actions">
+        <button type="submit" name="action" value="save_rule">Save rule</button>
+        <button type="submit" name="action" value="delete_rule" class="danger-button">Delete rule</button>
+      </div>
+    </form>"""
+
+
+def render_new_rule_panel(config: AppConfig) -> str:
+    target_options = "".join(
+        f"<option value=\"{html.escape(target.name)}\">{html.escape(target.name)}</option>"
+        for target in config.qradar_targets
+    )
+    return f"""
+    <form method="post" class="new-rule-box">
+      <input type="hidden" name="tab" value="rules">
+      <div class="rule-section-label">New reference set</div>
+      {text_field("Reference set name before first push", "new_reference_set", "")}
+      {text_field("Rule display name", "new_rule_name", "")}
+      <div class="grid two">
+        <label class="field">
+          <span>IOC type</span>
+          <select name="new_indicator_type">
+            <option value="ip">IP reference set</option>
+            <option value="domain">Domain reference set</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Target QRadar</span>
+          <select name="new_target_name">{target_options}</select>
+        </label>
+        {input_field("Minimum confidence", "new_min_confidence", 80, "number")}
+        {input_field("Minimum source matches", "new_min_source_matches", 1, "number")}
+      </div>
+      <button type="submit" name="action" value="add_rule">Create rule</button>
     </form>"""
 
 
@@ -842,6 +1158,7 @@ def render_preview_panel(config: AppConfig, preview: PreviewResult | None) -> st
           <div class="button-row">
             <button type="submit" name="action" value="preview">Preview feeds</button>
             <button type="submit" name="action" value="publish_file" class="ghost-button">Publish to file</button>
+            <button type="submit" name="action" value="publish_qradar" class="ghost-button">Publish to QRadar</button>
           </div>
         </div>
         {preview_html}
@@ -1221,6 +1538,12 @@ h3 {
   font-size: var(--text-caption);
   line-height: var(--leading-caption);
 }
+.panel-note {
+  margin: 0 0 var(--spacing-12);
+  color: var(--color-muted-ash);
+  font-size: var(--text-caption);
+  line-height: var(--leading-caption);
+}
 .grid { display: grid; gap: var(--spacing-12); }
 .two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .field {
@@ -1293,6 +1616,49 @@ input, select {
   color: var(--color-muted-ash);
   font-size: var(--text-caption);
   line-height: var(--leading-caption);
+}
+.rules-layout {
+  display: grid;
+  grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
+  gap: var(--spacing-24);
+  align-items: start;
+}
+.rule-tabs {
+  display: grid;
+  gap: var(--spacing-8);
+}
+.rule-tab {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-12);
+  border: 1px solid rgba(247, 247, 247, .08);
+  border-radius: var(--radius-lg);
+  padding: var(--spacing-12);
+  background: rgba(0, 0, 0, .12);
+}
+.rule-tab:hover,
+.rule-tab.active {
+  border-color: rgba(216, 255, 242, .36);
+  background: rgba(23, 63, 56, .22);
+}
+.rule-tab strong,
+.rule-tab span {
+  display: block;
+}
+.rule-tab strong {
+  color: var(--color-ghost-white);
+  word-break: break-word;
+}
+.rule-tab span:not(.set-type) {
+  color: var(--color-muted-ash);
+  font-size: var(--text-caption);
+}
+.new-rule-box {
+  display: grid;
+  gap: var(--spacing-12);
+  margin-top: var(--spacing-24);
+  border-top: 1px solid rgba(247, 247, 247, .08);
+  padding-top: var(--spacing-12);
 }
 .rule-section-label {
   color: var(--color-soft-stone);
@@ -1485,6 +1851,16 @@ button:hover { background: var(--color-ghost-white); }
   color: #ffb6ad;
   margin: var(--spacing-8) 0;
 }
+.search-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--spacing-8);
+  align-items: end;
+  margin-bottom: var(--spacing-12);
+}
+.form-actions {
+  margin-top: var(--spacing-12);
+}
 .tables {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1519,7 +1895,7 @@ td { color: var(--color-ghost-white); }
   nav { grid-template-columns: repeat(6, minmax(120px, 1fr)); overflow-x: auto; }
   .workspace { padding: var(--spacing-12); }
   .topbar { align-items: start; flex-direction: column; }
-  .tables, .two, .rule-grid, .identity-grid, .metric-grid, .metrics, .set-layout, .compact-metrics { grid-template-columns: 1fr; }
+  .tables, .two, .rule-grid, .identity-grid, .metric-grid, .metrics, .set-layout, .rules-layout, .compact-metrics, .search-row { grid-template-columns: 1fr; }
   .source-row { grid-template-columns: 1fr 72px; }
   .settings-row { align-items: stretch; flex-direction: column; }
   .reference-tile { grid-template-columns: 1fr; }

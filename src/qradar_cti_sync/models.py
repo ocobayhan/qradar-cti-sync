@@ -55,13 +55,14 @@ class AppConfig:
     sources: list[SourceConfig]
     qradar_targets: list[QRadarTargetConfig] = field(default_factory=list)
     publish_rules: list[PublishRule] = field(default_factory=list)
-    poll_interval_seconds: int = 3600
+    poll_interval_seconds: int = 600
     output_dir: str = "state"
     min_confidence: int = 50
     ip_min_source_matches: int = 1
     domain_min_source_matches: int = 1
     publish_mode: str = "qradar"
     file_output_path: str = "state/published_iocs.txt"
+    reference_refresh_interval_seconds: int = 1800
 
     def __post_init__(self) -> None:
         if not self.qradar_targets:
@@ -115,6 +116,7 @@ class AppConfig:
             "domain_min_source_matches": self.domain_min_source_matches,
             "publish_mode": self.publish_mode,
             "file_output_path": self.file_output_path,
+            "reference_refresh_interval_seconds": self.reference_refresh_interval_seconds,
         }
 
     @classmethod
@@ -163,13 +165,14 @@ class AppConfig:
             sources=sources,
             qradar_targets=qradar_targets,
             publish_rules=publish_rules,
-            poll_interval_seconds=payload.get("poll_interval_seconds", 3600),
+            poll_interval_seconds=payload.get("poll_interval_seconds", 600),
             output_dir=payload.get("output_dir", "state"),
             min_confidence=payload.get("min_confidence", 50),
             ip_min_source_matches=payload.get("ip_min_source_matches", 1),
             domain_min_source_matches=payload.get("domain_min_source_matches", 1),
             publish_mode=payload.get("publish_mode", "qradar"),
             file_output_path=payload.get("file_output_path", "state/published_iocs.txt"),
+            reference_refresh_interval_seconds=payload.get("reference_refresh_interval_seconds", 1800),
         )
 
 

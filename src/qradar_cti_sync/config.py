@@ -51,7 +51,7 @@ def build_config_interactively() -> AppConfig:
         input("Domain reference set name [CTI_DOMAIN_IOCS]: ").strip() or "CTI_DOMAIN_IOCS"
     )
     time_to_live = input("Reference set TTL [7 days]: ").strip() or "7 days"
-    poll_interval_seconds = prompt_int("Sync interval in seconds", 3600)
+    poll_interval_seconds = prompt_int("Sync interval in seconds", 600)
     min_confidence = prompt_int("Minimum confidence to publish", 50)
     ip_min_source_matches = prompt_int("Minimum source matches for IP indicators", 1)
     domain_min_source_matches = prompt_int("Minimum source matches for domain indicators", 1)

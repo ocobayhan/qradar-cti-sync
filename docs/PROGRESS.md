@@ -29,3 +29,9 @@
 - Added manual deletion of individual reference set values from the web UI; local file mode rewrites the matching file section, and QRadar mode calls the reference set value delete API.
 - Made the Rules screen clearer by splitting each rule into reference set identity and publish condition sections.
 - Added unit coverage for local reference set content loading and manual deletion.
+- Reworked the Rules screen into a tabbed rule editor so each managed reference set is edited independently.
+- Added UI actions for creating a named reference set rule before first publish, saving one rule, and deleting a rule from configuration.
+- Added manual refresh and configurable 30-minute auto-refresh for the Reference Sets screen.
+- Added a search field for filtering visible IP/domain/source values in the selected reference set.
+- Added a web action for publishing preview results to QRadar, using each rule's configured QRadar target.
+- Changed the default feed synchronization interval for new configs to 600 seconds.

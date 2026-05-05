@@ -8,7 +8,14 @@ import shutil
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from qradar_cti_sync.models import AppConfig, IOCRecord, PublishRule, QRadarConfig, SourceConfig
-from qradar_cti_sync.web import collect_preview, load_reference_set_content, remove_file_reference_value
+from qradar_cti_sync.web import (
+    apply_rule_action,
+    collect_preview,
+    filter_reference_rows,
+    load_reference_set_content,
+    remove_file_reference_value,
+    ReferenceSetRow,
+)
 
 
 class FakeSourceClient:
@@ -97,6 +104,45 @@ class WebPreviewTests(unittest.TestCase):
             self.assertEqual([row.value for row in content.rows], ["1.1.1.1"])
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_apply_rule_action_adds_and_deletes_reference_set_rules(self) -> None:
+        config = AppConfig(
+            qradar=QRadarConfig(base_url="https://qradar.local", api_token="secret"),
+            sources=[],
+            publish_rules=[
+                PublishRule(name="existing", indicator_type="ip", reference_set="CTI_EXISTING")
+            ],
+        )
+
+        added = apply_rule_action(
+            {
+                "action": ["add_rule"],
+                "new_reference_set": ["CTI_IP_HIGH"],
+                "new_rule_name": ["High IP"],
+                "new_indicator_type": ["ip"],
+                "new_min_confidence": ["85"],
+                "new_min_source_matches": ["2"],
+            },
+            config,
+        )
+        self.assertEqual(len(added.publish_rules), 2)
+        self.assertEqual(added.publish_rules[1].reference_set, "CTI_IP_HIGH")
+        self.assertEqual(added.publish_rules[1].min_confidence, 85)
+
+        deleted = apply_rule_action(
+            {"action": ["delete_rule"], "rule_index": ["0"]},
+            added,
+        )
+        self.assertEqual([rule.reference_set for rule in deleted.publish_rules], ["CTI_IP_HIGH"])
+
+    def test_filter_reference_rows_matches_indicator_or_source(self) -> None:
+        rows = [
+            ReferenceSetRow(value="8.8.8.8", source="feed-a"),
+            ReferenceSetRow(value="example.com", source="phishing-feed"),
+        ]
+
+        self.assertEqual([row.value for row in filter_reference_rows(rows, "8.8")], ["8.8.8.8"])
+        self.assertEqual([row.value for row in filter_reference_rows(rows, "phishing")], ["example.com"])
 
 
 if __name__ == "__main__":
