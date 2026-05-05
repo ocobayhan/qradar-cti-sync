@@ -20,3 +20,12 @@
 - Added tests for source-match filtering and web preview publishability.
 - Restyled the web UI into a dark command-center layout with sidebar navigation and separated screens for overview, sources, rules, publishing, and preview.
 - Replaced global publish thresholds with multiple publish rules that can target different reference sets, confidence bands, source scopes, IOC types, and QRadar targets.
+
+## 2026-05-05
+
+- Reoriented the web UI around managed QRadar reference sets instead of only CTI feed selection.
+- Added a Reference Sets screen that lists enabled publish rules as managed reference sets, including IOC type, confidence band, target QRadar, source-match threshold, and feed scope.
+- Added reference set content viewing for local file publish mode and QRadar publish mode.
+- Added manual deletion of individual reference set values from the web UI; local file mode rewrites the matching file section, and QRadar mode calls the reference set value delete API.
+- Made the Rules screen clearer by splitting each rule into reference set identity and publish condition sections.
+- Added unit coverage for local reference set content loading and manual deletion.

@@ -31,10 +31,19 @@ class QRadarClient:
             context.verify_mode = ssl.CERT_NONE
         return context
 
-    def _request(self, method: str, path: str, params: dict[str, str] | None = None) -> tuple[int, str]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, str] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, str]:
         query = f"?{urlencode(params)}" if params else ""
         url = f"{self.base_url}{path}{query}"
-        request = Request(url, method=method, headers=self.headers)
+        headers = dict(self.headers)
+        if extra_headers:
+            headers.update(extra_headers)
+        request = Request(url, method=method, headers=headers)
         try:
             with urlopen(request, timeout=30, context=self._build_context()) as response:
                 return response.status, response.read().decode("utf-8", errors="replace")
@@ -79,3 +88,36 @@ class QRadarClient:
                 )
             added += 1
         return added
+
+    def get_reference_set(self, name: str, limit: int = 200) -> dict:
+        status_code, body = self._request(
+            "GET",
+            f"/api/reference_data/sets/{quote(name, safe='')}",
+            params={
+                "fields": "name,element_type,number_of_elements,time_to_live,timeout_type,data(value,source,first_seen,last_seen)",
+            },
+            extra_headers={"Range": f"items=0-{max(0, limit - 1)}"},
+        )
+        if status_code == 404:
+            return {
+                "name": name,
+                "element_type": "",
+                "number_of_elements": 0,
+                "time_to_live": "",
+                "timeout_type": "",
+                "data": [],
+                "missing": True,
+            }
+        if status_code >= 400:
+            raise RuntimeError(f"Failed to read reference set {name}: HTTP {status_code} {body}")
+        return json.loads(body or "{}")
+
+    def delete_value(self, reference_set_name: str, value: str) -> None:
+        status_code, body = self._request(
+            "DELETE",
+            f"/api/reference_data/sets/{quote(reference_set_name, safe='')}/{quote(value, safe='')}",
+        )
+        if status_code >= 400:
+            raise RuntimeError(
+                f"Failed to delete value from reference set {reference_set_name}: HTTP {status_code} {body}"
+            )

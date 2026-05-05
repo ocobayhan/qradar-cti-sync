@@ -6,3 +6,4 @@ config/*.json
 !config/local_file_test.json
 state/
 tests/.tmp_state/
+.tmp/

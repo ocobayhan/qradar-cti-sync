@@ -3,7 +3,7 @@
 ## Functional
 
 - Provide an application that runs on Windows/Linux and collects IOC data from selected CTI sources.
-- Provide a local web interface for selecting CTI sources, reviewing collected IP/domain indicators, and tuning publish rules.
+- Provide a local web interface for managing CTI-owned QRadar reference sets, selecting CTI sources, reviewing collected IP/domain indicators, and tuning publish rules.
 - Ask the operator for QRadar API connection details and selected threat intelligence sources during initialization.
 - Allow QRadar and source settings to be edited from the web interface.
 - Support scheduled synchronization at configurable intervals.
@@ -12,6 +12,9 @@
 - Allow multiple publish rules, each with its own IOC type, confidence threshold, source-match threshold, source scope, QRadar target, and reference set name.
 - Allow source-specific rules so a trusted feed can be published directly without requiring agreement from other feeds.
 - Support separate reference sets for different confidence bands, such as medium-confidence and high-confidence IP/domain lists.
+- Show managed reference sets as first-class objects with their IOC type, target QRadar, confidence band, source-match requirement, and feed scope.
+- Show current values in each managed reference set.
+- Allow operators to manually delete individual values from managed reference sets.
 - Support multiple QRadar targets so the same application can publish selected rule outputs to different QRadar instances.
 - Show unique and publishable indicator counts before QRadar synchronization.
 - Write IP indicators into a configurable QRadar IP reference set.

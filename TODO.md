@@ -3,3 +3,5 @@
 - [x] Implement feed ingestion and normalization
 - [x] Implement QRadar reference set sync flow
 - [x] Add automated tests
+- [x] Add reference-set-first web management view
+- [x] Add manual deletion for managed reference set values

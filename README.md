@@ -1,11 +1,13 @@
 # QRadar CTI Sync
 
-QRadar CTI Sync is a Python application that collects IOC data from selected threat intelligence feeds, normalizes IP and domain indicators, lets operators review publishable indicators in a web UI, and writes approved results into QRadar reference sets or a local file.
+QRadar CTI Sync is a Python application for managing CTI-owned QRadar reference sets. It collects IOC data from selected threat intelligence feeds, normalizes IP and domain indicators, lets operators review and tune reference-set rules in a web UI, and writes approved results into QRadar reference sets or a local file.
 
 ## Features
 
 - Interactive setup wizard for QRadar and feed configuration
 - Local web UI for feed selection, IOC preview, and publish threshold tuning
+- Reference set management view for high/medium confidence IP and domain sets
+- Current reference set value inspection and manual value deletion
 - Built-in support for common open CTI feeds
 - IOC normalization, deduplication, and basic confidence scoring
 - Multiple publish rules for source-specific routing, confidence bands, and separate IP/domain reference sets
@@ -24,7 +26,7 @@ python -m qradar_cti_sync web --config config\qradar_cti_sync.json
 python -m qradar_cti_sync run --config config\qradar_cti_sync.json --once
 ```
 
-Open `http://127.0.0.1:8080` after starting the web UI. Use Preview feeds to collect enabled CTI sources and inspect unique versus publishable IP/domain indicators before writing anything to QRadar.
+Open `http://127.0.0.1:8080` after starting the web UI. Use Reference Sets to review the CTI-owned sets produced by enabled rules, Rules to define high/medium confidence IP or domain sets, and Preview feeds to inspect unique versus publishable indicators before writing anything to QRadar.
 
 ## Built-in Sources
 
