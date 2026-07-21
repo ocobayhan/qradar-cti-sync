@@ -1,9 +1,14 @@
 .venv/
 __pycache__/
 *.pyc
+build/
+*.egg-info/
 config/*.json
 !config/*.example.json
 !config/local_file_test.json
 state/
+backups/
 tests/.tmp_state/
 .tmp/
+.env
+design-system/

@@ -52,7 +52,6 @@ def build_config_interactively() -> AppConfig:
     )
     time_to_live = input("Reference set TTL [7 days]: ").strip() or "7 days"
     poll_interval_seconds = prompt_int("Sync interval in seconds", 600)
-    min_confidence = prompt_int("Minimum confidence to publish", 50)
     ip_min_source_matches = prompt_int("Minimum source matches for IP indicators", 1)
     domain_min_source_matches = prompt_int("Minimum source matches for domain indicators", 1)
     output_dir = input("State directory [state]: ").strip() or "state"
@@ -95,7 +94,6 @@ def build_config_interactively() -> AppConfig:
         sources=selected_sources,
         poll_interval_seconds=poll_interval_seconds,
         output_dir=output_dir,
-        min_confidence=min_confidence,
         ip_min_source_matches=ip_min_source_matches,
         domain_min_source_matches=domain_min_source_matches,
         publish_mode=publish_mode,

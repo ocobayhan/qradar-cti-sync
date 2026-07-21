@@ -11,6 +11,20 @@
   },
   "sources": [
     {
+      "name": "usom_tr_api",
+      "enabled": true,
+      "weight": 70,
+      "min_confidence": 70,
+      "interval_seconds": 3600
+    },
+    {
+      "name": "cins_army_badguys",
+      "enabled": true,
+      "weight": 75,
+      "min_confidence": 75,
+      "interval_seconds": 3600
+    },
+    {
       "name": "abuse_ch_feodo_ip_blocklist",
       "enabled": true,
       "weight": 75,
@@ -37,6 +51,69 @@
       "weight": 65,
       "min_confidence": 65,
       "interval_seconds": 1800
+    },
+    {
+      "name": "stamparm_ipsum",
+      "enabled": true,
+      "weight": 70,
+      "min_confidence": 70,
+      "interval_seconds": 86400
+    },
+    {
+      "name": "firehol_level1",
+      "enabled": true,
+      "weight": 80,
+      "min_confidence": 80,
+      "interval_seconds": 3600
+    },
+    {
+      "name": "blocklist_de_all",
+      "enabled": true,
+      "weight": 65,
+      "min_confidence": 65,
+      "interval_seconds": 3600
+    },
+    {
+      "name": "spamhaus_drop",
+      "enabled": true,
+      "weight": 90,
+      "min_confidence": 90,
+      "interval_seconds": 86400
+    },
+    {
+      "name": "spamhaus_edrop",
+      "enabled": true,
+      "weight": 90,
+      "min_confidence": 90,
+      "interval_seconds": 86400
+    },
+    {
+      "name": "emerging_threats_compromised",
+      "enabled": true,
+      "weight": 80,
+      "min_confidence": 80,
+      "interval_seconds": 86400
+    },
+    {
+      "name": "binary_defense_banlist",
+      "enabled": true,
+      "weight": 85,
+      "min_confidence": 85,
+      "interval_seconds": 86400
+    },
+    {
+      "name": "isc_tor_exit_nodes",
+      "enabled": true,
+      "weight": 65,
+      "min_confidence": 65,
+      "interval_seconds": 3600
+    },
+    {
+      "name": "isc_bots",
+      "enabled": true,
+      "weight": 75,
+      "min_confidence": 75,
+      "interval_seconds": 3600
     }
   ],
   "qradar_targets": [
@@ -57,9 +134,26 @@
       "enabled": true,
       "min_confidence": 60,
       "min_source_matches": 1,
-      "source_names": [],
+      "source_names": [
+        "usom_tr_api",
+        "cins_army_badguys",
+        "abuse_ch_feodo_ip_blocklist",
+        "abuse_ch_sslbl_ip_blocklist",
+        "abuse_ch_urlhaus_online",
+        "openphish_feed",
+        "stamparm_ipsum",
+        "firehol_level1",
+        "blocklist_de_all",
+        "spamhaus_drop",
+        "spamhaus_edrop",
+        "emerging_threats_compromised",
+        "binary_defense_banlist",
+        "isc_tor_exit_nodes",
+        "isc_bots"
+      ],
       "time_to_live": "7 days",
-      "timeout_type": "LAST_SEEN"
+      "timeout_type": "LAST_SEEN",
+      "reference_set_created": false
     },
     {
       "name": "All selected Domains",
@@ -69,9 +163,26 @@
       "enabled": true,
       "min_confidence": 60,
       "min_source_matches": 1,
-      "source_names": [],
+      "source_names": [
+        "usom_tr_api",
+        "cins_army_badguys",
+        "abuse_ch_feodo_ip_blocklist",
+        "abuse_ch_sslbl_ip_blocklist",
+        "abuse_ch_urlhaus_online",
+        "openphish_feed",
+        "stamparm_ipsum",
+        "firehol_level1",
+        "blocklist_de_all",
+        "spamhaus_drop",
+        "spamhaus_edrop",
+        "emerging_threats_compromised",
+        "binary_defense_banlist",
+        "isc_tor_exit_nodes",
+        "isc_bots"
+      ],
       "time_to_live": "7 days",
-      "timeout_type": "LAST_SEEN"
+      "timeout_type": "LAST_SEEN",
+      "reference_set_created": false
     }
   ],
   "poll_interval_seconds": 3600,
@@ -80,5 +191,7 @@
   "ip_min_source_matches": 1,
   "domain_min_source_matches": 1,
   "publish_mode": "file",
-  "file_output_path": "state/published_iocs.txt"
+  "file_output_path": "state/published_iocs.txt",
+  "reference_refresh_interval_seconds": 1800,
+  "scheduler_enabled": false
 }

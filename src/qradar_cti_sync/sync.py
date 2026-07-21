@@ -4,6 +4,7 @@ import json
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Callable
 
 from qradar_cti_sync.models import AggregatedIOC, AppConfig, IOCRecord, PublishRule
 from qradar_cti_sync.publisher import Publisher
@@ -47,18 +48,25 @@ def filter_by_source_matches(
     }
 
 
-def evaluate_publish_rule(records: list[IOCRecord], rule: PublishRule) -> dict[str, AggregatedIOC]:
+def evaluate_publish_rule(
+    records: list[IOCRecord],
+    rule: PublishRule,
+    global_excluded_values: set[str] | None = None,
+) -> dict[str, AggregatedIOC]:
     if not rule.enabled:
         return {}
     selected_sources = set(rule.source_names)
+    excluded_values = set(rule.excluded_values)
+    if global_excluded_values:
+        excluded_values |= global_excluded_values
     scoped_records = [
         record
         for record in records
         if record.indicator_type == rule.indicator_type
-        and record.confidence >= rule.min_confidence
         and (not selected_sources or record.source in selected_sources)
+        and record.value not in excluded_values
     ]
-    aggregated = aggregate_records(scoped_records, rule.min_confidence)
+    aggregated = aggregate_records(scoped_records, 0)
     return {
         value: item
         for value, item in aggregated[rule.indicator_type].items()
@@ -69,8 +77,13 @@ def evaluate_publish_rule(records: list[IOCRecord], rule: PublishRule) -> dict[s
 def evaluate_publish_rules(
     records: list[IOCRecord],
     rules: list[PublishRule],
+    global_excluded_values: set[str] | None = None,
 ) -> dict[str, dict[str, AggregatedIOC]]:
-    return {rule.name: evaluate_publish_rule(records, rule) for rule in rules if rule.enabled}
+    return {
+        rule.name: evaluate_publish_rule(records, rule, global_excluded_values)
+        for rule in rules
+        if rule.enabled
+    }
 
 
 def write_state(state_path: Path, payload: dict) -> None:
@@ -84,11 +97,48 @@ def load_state(state_path: Path) -> dict:
     return json.loads(state_path.read_text(encoding="utf-8"))
 
 
+def _sync_one_source(
+    name: str,
+    enabled: bool,
+    interval_seconds: int,
+    fetch: Callable[[], list[IOCRecord]],
+    now: int,
+    previous_source_runs: dict,
+    all_records: list[IOCRecord],
+    source_errors: dict[str, str],
+    source_counts: dict[str, int],
+    stale_sources: dict[str, str],
+    skipped_sources: dict[str, str],
+    source_last_success_epoch: dict,
+) -> None:
+    if not enabled:
+        return
+    last_success_epoch = previous_source_runs.get(name)
+
+    if last_success_epoch:
+        elapsed = now - int(last_success_epoch)
+        if elapsed > interval_seconds * 2:
+            stale_sources[name] = f"Stale: {elapsed}s elapsed, expected {interval_seconds}s"
+
+    if last_success_epoch and now - int(last_success_epoch) < interval_seconds:
+        skipped_sources[name] = "interval_not_elapsed"
+        return
+    try:
+        records = fetch()
+    except Exception as exc:
+        source_errors[name] = str(exc)
+        return
+    all_records.extend(records)
+    source_counts[name] = len(records)
+    source_last_success_epoch[name] = now
+
+
 def run_sync_cycle(
     config: AppConfig,
     source_client: SourceClient,
     publisher: Publisher | None,
     dry_run: bool = False,
+    on_aggregated: Callable[[dict[str, dict[str, AggregatedIOC]]], None] | None = None,
 ) -> dict[str, int]:
     state_path = config.output_path / "last_run.json"
     previous_state = load_state(state_path)
@@ -99,26 +149,46 @@ def run_sync_cycle(
     source_errors: dict[str, str] = {}
     source_counts: dict[str, int] = defaultdict(int)
     skipped_sources: dict[str, str] = {}
+    stale_sources: dict[str, str] = {}
     source_last_success_epoch = dict(previous_source_runs)
 
     for source_config in config.sources:
-        if not source_config.enabled:
-            continue
-        last_success_epoch = previous_source_runs.get(source_config.name)
-        if last_success_epoch and now - int(last_success_epoch) < source_config.interval_seconds:
-            skipped_sources[source_config.name] = "interval_not_elapsed"
-            continue
-        try:
-            records = source_client.fetch(source_config)
-        except Exception as exc:
-            source_errors[source_config.name] = str(exc)
-            continue
-        all_records.extend(records)
-        source_counts[source_config.name] = len(records)
-        source_last_success_epoch[source_config.name] = now
+        _sync_one_source(
+            source_config.name,
+            source_config.enabled,
+            source_config.interval_seconds,
+            lambda sc=source_config: source_client.fetch(sc),
+            now,
+            previous_source_runs,
+            all_records,
+            source_errors,
+            source_counts,
+            stale_sources,
+            skipped_sources,
+            source_last_success_epoch,
+        )
+    for custom_config in config.custom_sources:
+        _sync_one_source(
+            custom_config.name,
+            custom_config.enabled,
+            custom_config.interval_seconds,
+            lambda cc=custom_config: source_client.fetch_custom(cc),
+            now,
+            previous_source_runs,
+            all_records,
+            source_errors,
+            source_counts,
+            stale_sources,
+            skipped_sources,
+            source_last_success_epoch,
+        )
 
-    aggregated = aggregate_records(all_records, config.min_confidence)
-    rule_matches = evaluate_publish_rules(all_records, config.publish_rules)
+    aggregated = aggregate_records(all_records, 0)
+    if on_aggregated is not None:
+        on_aggregated(aggregated)
+    rule_matches = evaluate_publish_rules(
+        all_records, config.publish_rules, set(config.global_excluded_values)
+    )
     ip_values = sorted(aggregated["ip"])
     domain_values = sorted(aggregated["domain"])
     publishable_ip_values = sorted(
@@ -155,6 +225,7 @@ def run_sync_cycle(
         "source_counts": dict(source_counts),
         "source_errors": source_errors,
         "skipped_sources": skipped_sources,
+        "stale_sources": stale_sources,
         "source_last_success_epoch": source_last_success_epoch,
         "published_ip_count": published_ip_count,
         "published_domain_count": published_domain_count,

@@ -9,9 +9,31 @@ from typing import Any
 class SourceConfig:
     name: str
     enabled: bool = True
+    # weight/min_confidence: no longer used to gate publishing (sync.py's
+    # evaluate_publish_rule/aggregate_records ignore confidence entirely —
+    # source-count/overlap via PublishRule.source_names/min_source_matches is
+    # the trust signal now). Kept only so existing saved config files with
+    # these keys keep loading without a migration step.
     weight: int = 50
     min_confidence: int = 50
     interval_seconds: int = 3600
+
+
+@dataclass(slots=True)
+class CustomSourceConfig:
+    name: str
+    url: str
+    format: str = "plain"
+    indicator_hint: str = "ip"
+    enabled: bool = True
+    weight: int = 50
+    interval_seconds: int = 3600
+    # JSON format only: dotted key path to the array of items (blank = the
+    # parsed JSON document itself must be an array), and a dotted key path
+    # within each item to the indicator string (blank = the item itself must
+    # be a string). Example: list_path="data", value_path="indicator".
+    json_list_path: str = ""
+    json_value_path: str = ""
 
 
 @dataclass(slots=True)
@@ -42,11 +64,16 @@ class PublishRule:
     reference_set: str
     target_name: str = "primary"
     enabled: bool = True
+    # min_confidence: no longer used to gate publishing — see the comment on
+    # SourceConfig.weight/min_confidence. source_names + min_source_matches
+    # (below) are the real filter now.
     min_confidence: int = 50
     min_source_matches: int = 1
     source_names: list[str] = field(default_factory=list)
     time_to_live: str = "7 days"
     timeout_type: str = "LAST_SEEN"
+    reference_set_created: bool = False
+    excluded_values: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -55,14 +82,22 @@ class AppConfig:
     sources: list[SourceConfig]
     qradar_targets: list[QRadarTargetConfig] = field(default_factory=list)
     publish_rules: list[PublishRule] = field(default_factory=list)
+    custom_sources: list[CustomSourceConfig] = field(default_factory=list)
     poll_interval_seconds: int = 600
     output_dir: str = "state"
+    # min_confidence: no longer used to gate publishing — see the comment on
+    # SourceConfig.weight/min_confidence.
     min_confidence: int = 50
     ip_min_source_matches: int = 1
     domain_min_source_matches: int = 1
     publish_mode: str = "qradar"
     file_output_path: str = "state/published_iocs.txt"
     reference_refresh_interval_seconds: int = 1800
+    scheduler_enabled: bool = False
+    # Applies across every rule, regardless of source/type scope — unlike
+    # PublishRule.excluded_values (per-rule, populated by deleting a
+    # published value). A value here never publishes anywhere.
+    global_excluded_values: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.qradar_targets:
@@ -109,6 +144,7 @@ class AppConfig:
             "sources": [asdict(item) for item in self.sources],
             "qradar_targets": [asdict(item) for item in self.qradar_targets],
             "publish_rules": [asdict(item) for item in self.publish_rules],
+            "custom_sources": [asdict(item) for item in self.custom_sources],
             "poll_interval_seconds": self.poll_interval_seconds,
             "output_dir": self.output_dir,
             "min_confidence": self.min_confidence,
@@ -117,6 +153,8 @@ class AppConfig:
             "publish_mode": self.publish_mode,
             "file_output_path": self.file_output_path,
             "reference_refresh_interval_seconds": self.reference_refresh_interval_seconds,
+            "scheduler_enabled": self.scheduler_enabled,
+            "global_excluded_values": self.global_excluded_values,
         }
 
     @classmethod
@@ -160,11 +198,13 @@ class AppConfig:
                 timeout_type=qradar.timeout_type,
             ),
         ]
+        custom_sources = [CustomSourceConfig(**item) for item in payload.get("custom_sources", [])]
         return cls(
             qradar=qradar,
             sources=sources,
             qradar_targets=qradar_targets,
             publish_rules=publish_rules,
+            custom_sources=custom_sources,
             poll_interval_seconds=payload.get("poll_interval_seconds", 600),
             output_dir=payload.get("output_dir", "state"),
             min_confidence=payload.get("min_confidence", 50),
@@ -173,6 +213,8 @@ class AppConfig:
             publish_mode=payload.get("publish_mode", "qradar"),
             file_output_path=payload.get("file_output_path", "state/published_iocs.txt"),
             reference_refresh_interval_seconds=payload.get("reference_refresh_interval_seconds", 1800),
+            scheduler_enabled=payload.get("scheduler_enabled", False),
+            global_excluded_values=payload.get("global_excluded_values", []),
         )
 
 

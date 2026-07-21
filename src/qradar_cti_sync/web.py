@@ -1,7 +1,15 @@
 from __future__ import annotations
 
+import hmac
 import html
-from dataclasses import dataclass
+import json
+import os
+import re
+import secrets
+import shutil
+import threading
+import time
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -11,6 +19,7 @@ from qradar_cti_sync.config import load_config, save_config
 from qradar_cti_sync.models import (
     AggregatedIOC,
     AppConfig,
+    CustomSourceConfig,
     PublishRule,
     QRadarConfig,
     QRadarTargetConfig,
@@ -18,8 +27,70 @@ from qradar_cti_sync.models import (
 )
 from qradar_cti_sync.publisher import FilePublisher, MultiQRadarPublisher
 from qradar_cti_sync.qradar import QRadarClient
+from qradar_cti_sync.normalizers import normalize_indicator
 from qradar_cti_sync.sources import BUILTIN_SOURCES, SourceClient
-from qradar_cti_sync.sync import aggregate_records, evaluate_publish_rules
+from qradar_cti_sync.sync import aggregate_records, evaluate_publish_rules, load_state
+
+# Guards every config load-mutate-save cycle. WebHandler runs under
+# ThreadingHTTPServer (one thread per request) and auto_sync_loop writes from
+# a separate background thread, so two config.json read-modify-write cycles
+# can otherwise interleave and silently drop one side's changes.
+_CONFIG_LOCK = threading.Lock()
+
+# Optional single-operator login gate. Disabled (today's behavior, no prompt)
+# unless QRADAR_CTI_SYNC_UI_PASSWORD is set in the environment the `web`
+# command runs under — this holds write access to real QRadar credentials, so
+# once more than one QRadar target is in play it's worth turning on. Sessions
+# are an in-memory token set: simplest correct option for a single local
+# process, and a server restart naturally invalidates every open session.
+_SESSION_COOKIE_NAME = "qcs_session"
+_SESSION_TTL_SECONDS = 12 * 3600
+_SESSION_LOCK = threading.Lock()
+# token -> (username, expiry_epoch)
+_ACTIVE_SESSIONS: dict[str, tuple[str, float]] = {}
+
+
+def _ui_password() -> str:
+    return os.environ.get("QRADAR_CTI_SYNC_UI_PASSWORD", "")
+
+
+def _ui_username() -> str:
+    return os.environ.get("QRADAR_CTI_SYNC_UI_USERNAME", "admin")
+
+
+def _create_session(username: str) -> str:
+    token = secrets.token_urlsafe(32)
+    with _SESSION_LOCK:
+        _ACTIVE_SESSIONS[token] = (username, time.time() + _SESSION_TTL_SECONDS)
+    return token
+
+
+def _session_is_valid(token: str | None) -> bool:
+    if not token:
+        return False
+    with _SESSION_LOCK:
+        entry = _ACTIVE_SESSIONS.get(token)
+        if entry is None:
+            return False
+        if entry[1] < time.time():
+            del _ACTIVE_SESSIONS[token]
+            return False
+        return True
+
+
+def _session_username(token: str | None) -> str | None:
+    if not token:
+        return None
+    with _SESSION_LOCK:
+        entry = _ACTIVE_SESSIONS.get(token)
+        return entry[0] if entry else None
+
+
+def _clear_session(token: str | None) -> None:
+    if not token:
+        return
+    with _SESSION_LOCK:
+        _ACTIVE_SESSIONS.pop(token, None)
 
 
 @dataclass(slots=True)
@@ -94,13 +165,41 @@ def default_config() -> AppConfig:
         publish_mode="file",
         file_output_path="state/published_iocs.txt",
         reference_refresh_interval_seconds=1800,
+        scheduler_enabled=False,
     )
 
 
 def load_or_default_config(config_path: Path) -> AppConfig:
     if config_path.exists():
-        return load_config(config_path)
+        return with_builtin_source_catalog(load_config(config_path))
     return default_config()
+
+
+def with_builtin_source_catalog(config: AppConfig) -> AppConfig:
+    existing_sources = {source.name: source for source in config.sources}
+    sources: list[SourceConfig] = []
+    for name, definition in BUILTIN_SOURCES.items():
+        existing = existing_sources.get(name)
+        if existing:
+            sources.append(existing)
+        else:
+            sources.append(
+                SourceConfig(
+                    name=name,
+                    enabled=True,
+                    weight=definition.default_weight,
+                    min_confidence=definition.default_weight,
+                    interval_seconds=definition.default_interval_seconds,
+                )
+            )
+    sources.extend(
+        source
+        for source in config.sources
+        if source.name not in BUILTIN_SOURCES
+    )
+    if sources == config.sources:
+        return config
+    return replace(config, sources=sources)
 
 
 def collect_preview(config: AppConfig, source_client: SourceClient) -> PreviewResult:
@@ -119,8 +218,21 @@ def collect_preview(config: AppConfig, source_client: SourceClient) -> PreviewRe
         records.extend(fetched)
         source_counts[source_config.name] = len(fetched)
 
-    aggregated = aggregate_records(records, config.min_confidence)
-    rule_matches = evaluate_publish_rules(records, config.publish_rules)
+    for custom_config in config.custom_sources:
+        if not custom_config.enabled:
+            continue
+        try:
+            fetched = source_client.fetch_custom(custom_config)
+        except Exception as exc:
+            source_errors[custom_config.name] = str(exc)
+            continue
+        records.extend(fetched)
+        source_counts[custom_config.name] = len(fetched)
+
+    aggregated = aggregate_records(records, 0)
+    rule_matches = evaluate_publish_rules(
+        records, config.publish_rules, set(config.global_excluded_values)
+    )
     return PreviewResult(
         source_counts=source_counts,
         source_errors=source_errors,
@@ -132,8 +244,162 @@ def collect_preview(config: AppConfig, source_client: SourceClient) -> PreviewRe
     )
 
 
+def _scan_snapshot_path(config: AppConfig) -> Path:
+    return Path(config.output_dir) / "last_scan.json"
+
+
+def _build_snapshot_payload(
+    ip_items: list[AggregatedIOC], domain_items: list[AggregatedIOC], previous_first_seen: dict | None = None
+) -> dict:
+    # first_seen carries forward from the previous snapshot for values still
+    # present, and is stamped "now" only for values that are genuinely new —
+    # this is our own first-observed date, not the feed's (almost none of
+    # the catalog exposes one), and it naturally self-prunes: a value that
+    # drops out of every feed just isn't in ip_items/domain_items next run,
+    # so it's dropped here too rather than accumulating forever.
+    previous_first_seen = previous_first_seen or {}
+    now = int(time.time())
+    first_seen = {
+        item.value: previous_first_seen.get(item.value, now) for item in [*ip_items, *domain_items]
+    }
+    return {
+        "scanned_at": now,
+        "ip": [{"value": item.value, "sources": sorted(item.sources)} for item in ip_items],
+        "domain": [{"value": item.value, "sources": sorted(item.sources)} for item in domain_items],
+        "first_seen": first_seen,
+    }
+
+
+def write_scan_snapshot(config: AppConfig, ip_items: list[AggregatedIOC], domain_items: list[AggregatedIOC]) -> None:
+    previous = load_scan_snapshot(config) or {}
+    path = _scan_snapshot_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = _build_snapshot_payload(ip_items, domain_items, previous.get("first_seen"))
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def save_scan_snapshot(config: AppConfig, preview: PreviewResult) -> None:
+    write_scan_snapshot(config, preview.unique.get("ip", []), preview.unique.get("domain", []))
+
+
+def load_scan_snapshot(config: AppConfig) -> dict | None:
+    path = _scan_snapshot_path(config)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+_AUDIT_LOCK = threading.Lock()
+
+
+def _audit_log_path(config: AppConfig) -> Path:
+    return Path(config.output_dir) / "audit_log.jsonl"
+
+
+def append_audit_entry(config: AppConfig, actor: str, action: str, detail: str) -> None:
+    path = _audit_log_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"ts": int(time.time()), "actor": actor, "action": action, "detail": detail}
+    with _AUDIT_LOCK:
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry) + "\n")
+
+
+def load_audit_entries(config: AppConfig, limit: int = 500) -> list[dict]:
+    path = _audit_log_path(config)
+    if not path.exists():
+        return []
+    entries: list[dict] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    entries.reverse()
+    return entries[:limit]
+
+
+def _estimate_rule_matches(
+    unique_items: list[AggregatedIOC], rule: PublishRule, global_excluded_values: set[str] | None = None
+) -> list[AggregatedIOC]:
+    required = set(rule.source_names)
+    threshold = max(1, rule.min_source_matches)
+    excluded = set(rule.excluded_values)
+    if global_excluded_values:
+        excluded |= global_excluded_values
+    return [
+        item
+        for item in unique_items
+        if (not required or required.issubset(item.sources))
+        and len(item.sources) >= threshold
+        and item.value not in excluded
+    ]
+
+
+def load_scan_snapshot_as_preview(config: AppConfig) -> tuple[PreviewResult, int] | None:
+    # Reconstructs a PreviewResult from the cached last_scan.json so Yayınla
+    # (and anything else that wants a preview-shaped view) can show the last
+    # known state instantly on a plain page load, without a live re-fetch.
+    # rule_matches here are an *estimate* (scope + threshold only, no
+    # excluded_values) — good enough for display; actual publishing always
+    # runs a fresh collect_preview + evaluate_publish_rules first.
+    snapshot = load_scan_snapshot(config)
+    if snapshot is None:
+        return None
+    unique = {
+        "ip": [
+            AggregatedIOC(item["value"], "ip", 0, set(item["sources"]))
+            for item in snapshot.get("ip", [])
+        ],
+        "domain": [
+            AggregatedIOC(item["value"], "domain", 0, set(item["sources"]))
+            for item in snapshot.get("domain", [])
+        ],
+    }
+    global_excluded = set(config.global_excluded_values)
+    rule_matches = {
+        rule.name: _estimate_rule_matches(unique.get(rule.indicator_type, []), rule, global_excluded)
+        for rule in config.publish_rules
+        if rule.enabled
+    }
+    preview = PreviewResult(source_counts={}, source_errors={}, unique=unique, rule_matches=rule_matches)
+    return preview, snapshot.get("scanned_at", 0)
+
+
 def managed_reference_rules(config: AppConfig) -> list[PublishRule]:
     return [rule for rule in config.publish_rules if rule.enabled]
+
+
+def filter_managed_rules(
+    rules: list[PublishRule],
+    target: str,
+    ioc_type: str,
+    lifecycle_state: str,
+    search: str,
+) -> list[PublishRule]:
+    filtered = rules
+    if target:
+        filtered = [rule for rule in filtered if rule.target_name == target]
+    if ioc_type:
+        filtered = [rule for rule in filtered if rule.indicator_type == ioc_type]
+    if lifecycle_state:
+        locked = lifecycle_state == "locked"
+        filtered = [rule for rule in filtered if rule.reference_set_created == locked]
+    needle = search.strip().lower()
+    if needle:
+        filtered = [
+            rule
+            for rule in filtered
+            if needle in rule.reference_set.lower() or needle in rule.name.lower()
+        ]
+    return filtered
 
 
 def selected_reference_rule(config: AppConfig, reference_set: str | None) -> PublishRule | None:
@@ -141,6 +407,72 @@ def selected_reference_rule(config: AppConfig, reference_set: str | None) -> Pub
     if reference_set:
         return next((rule for rule in rules if rule.reference_set == reference_set), None)
     return rules[0] if rules else None
+
+
+def mark_reference_sets_created(config: AppConfig, rule_names: set[str]) -> AppConfig:
+    if not rule_names:
+        return config
+    return replace(
+        config,
+        publish_rules=[
+            replace(rule, reference_set_created=True) if rule.name in rule_names else rule
+            for rule in config.publish_rules
+        ],
+    )
+
+
+def apply_config_update(config_path: Path, mutator) -> AppConfig:
+    """Reload the freshest config from disk, apply mutator, and save — atomically.
+
+    Use this instead of a bare load()...save() pair whenever the save happens
+    after a slow network call (QRadar publish, reference set refresh). Reusing
+    a config object loaded before that call would silently overwrite whatever
+    another request or the background scheduler saved in the meantime.
+    """
+    with _CONFIG_LOCK:
+        fresh = load_or_default_config(config_path)
+        updated = mutator(fresh)
+        save_config(updated, config_path)
+        return updated
+
+
+def add_excluded_value(config: AppConfig, rule_name: str, value: str) -> AppConfig:
+    return replace(
+        config,
+        publish_rules=[
+            replace(rule, excluded_values=sorted(set(rule.excluded_values) | {value}))
+            if rule.name == rule_name
+            else rule
+            for rule in config.publish_rules
+        ],
+    )
+
+
+def remove_excluded_value(config: AppConfig, rule_name: str, value: str) -> AppConfig:
+    return replace(
+        config,
+        publish_rules=[
+            replace(rule, excluded_values=[v for v in rule.excluded_values if v != value])
+            if rule.name == rule_name
+            else rule
+            for rule in config.publish_rules
+        ],
+    )
+
+
+def add_global_excluded_value(config: AppConfig, value: str) -> AppConfig:
+    value = value.strip()
+    if not value:
+        return config
+    return replace(
+        config, global_excluded_values=sorted(set(config.global_excluded_values) | {value})
+    )
+
+
+def remove_global_excluded_value(config: AppConfig, value: str) -> AppConfig:
+    return replace(
+        config, global_excluded_values=[v for v in config.global_excluded_values if v != value]
+    )
 
 
 def load_reference_set_content(config: AppConfig, rule: PublishRule | None) -> ReferenceSetContent | None:
@@ -186,19 +518,64 @@ def delete_reference_value(config: AppConfig, rule: PublishRule, value: str) -> 
     if config.publish_mode == "file":
         removed = remove_file_reference_value(config.file_output_path, rule.reference_set, value)
         if removed:
-            return f"Deleted {value} from local reference set {rule.reference_set}"
-        return f"{value} was not found in local reference set {rule.reference_set}"
+            return f"{value} silindi ({rule.reference_set})"
+        return f"{value} bu listede bulunamadı ({rule.reference_set})"
 
     target = next((item for item in config.qradar_targets if item.name == rule.target_name), None)
     if target is None:
-        raise ValueError(f"QRadar target not found: {rule.target_name}")
+        raise ValueError(f"QRadar hedefi bulunamadı: {rule.target_name}")
     QRadarClient(
         base_url=target.base_url,
         api_token=target.api_token,
         api_version=target.api_version,
         verify_tls=target.verify_tls,
     ).delete_value(rule.reference_set, value)
-    return f"Deleted {value} from QRadar reference set {rule.reference_set}"
+    return f"{value} QRadar'dan silindi ({rule.reference_set})"
+
+
+def add_reference_values(config: AppConfig, rule: PublishRule, raw_values: str) -> str:
+    values, rejected = normalize_manual_reference_values(raw_values, rule.indicator_type)
+    if not values:
+        return f"Geçerli bir {rule.indicator_type} değeri girilmedi"
+    if config.publish_mode == "file":
+        added = add_file_reference_values(config.file_output_path, rule, values)
+        suffix = f"; {len(rejected)} geçersiz değer atlandı" if rejected else ""
+        return f"{added} değer eklendi ({rule.reference_set}){suffix}"
+
+    target = next((item for item in config.qradar_targets if item.name == rule.target_name), None)
+    if target is None:
+        raise ValueError(f"QRadar hedefi bulunamadı: {rule.target_name}")
+    added = QRadarClient(
+        base_url=target.base_url,
+        api_token=target.api_token,
+        api_version=target.api_version,
+        verify_tls=target.verify_tls,
+    ).add_values(rule.reference_set, values, "qradar-cti-sync-manual")
+    suffix = f"; {len(rejected)} geçersiz değer atlandı" if rejected else ""
+    return f"{added} değer QRadar'a eklendi ({rule.reference_set}){suffix}"
+
+
+def normalize_manual_reference_values(raw_values: str, indicator_type: str) -> tuple[list[str], list[str]]:
+    accepted: list[str] = []
+    rejected: list[str] = []
+    seen: set[str] = set()
+    for raw_value in raw_values.replace(",", "\n").splitlines():
+        candidate = raw_value.strip()
+        if not candidate:
+            continue
+        normalized = [
+            value
+            for value, value_type in normalize_indicator(candidate, preferred_type=indicator_type)
+            if value_type == indicator_type
+        ]
+        if not normalized:
+            rejected.append(candidate)
+            continue
+        for value in normalized:
+            if value not in seen:
+                seen.add(value)
+                accepted.append(value)
+    return accepted, rejected
 
 
 def read_file_reference_sections(file_output_path: str) -> dict[str, list[str]]:
@@ -249,6 +626,45 @@ def remove_file_reference_value(file_output_path: str, reference_set: str, value
     return removed
 
 
+def add_file_reference_values(file_output_path: str, rule: PublishRule, values: list[str]) -> int:
+    path = Path(file_output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_text(f"[{rule.name} -> {rule.target_name}/{rule.reference_set}]\n", encoding="utf-8")
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    current_reference_set = ""
+    section_found = False
+    insert_index = len(lines)
+    existing_values: set[str] = set()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if section_found and insert_index == len(lines):
+                insert_index = index
+                break
+            current_reference_set = reference_set_from_file_heading(stripped[1:-1])
+            section_found = current_reference_set == rule.reference_set
+            if section_found:
+                insert_index = len(lines)
+            continue
+        if section_found and stripped:
+            existing_values.add(stripped)
+
+    if not section_found:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(f"[{rule.name} -> {rule.target_name}/{rule.reference_set}]")
+        insert_index = len(lines)
+
+    new_values = [value for value in values if value not in existing_values]
+    if not new_values:
+        return 0
+    updated_lines = lines[:insert_index] + new_values + lines[insert_index:]
+    path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    return len(new_values)
+
+
 def config_from_form(form: dict[str, list[str]], current: AppConfig) -> AppConfig:
     sources = current.sources
     if "sources_present" in form:
@@ -277,8 +693,8 @@ def config_from_form(form: dict[str, list[str]], current: AppConfig) -> AppConfi
         qradar_targets = targets_from_form(form, current)
 
     publish_rules = current.publish_rules
-    if "rules_present" in form:
-        publish_rules = rules_from_form(form, current)
+
+    custom_sources = current.custom_sources
 
     primary_target = qradar_targets[0] if qradar_targets else QRadarTargetConfig(
         name="primary",
@@ -302,6 +718,7 @@ def config_from_form(form: dict[str, list[str]], current: AppConfig) -> AppConfi
         sources=sources,
         qradar_targets=qradar_targets,
         publish_rules=publish_rules,
+        custom_sources=custom_sources,
         poll_interval_seconds=_int_value(form, "poll_interval_seconds", current.poll_interval_seconds),
         output_dir=_str_value(form, "output_dir", current.output_dir),
         min_confidence=_int_value(form, "min_confidence", current.min_confidence),
@@ -318,6 +735,8 @@ def config_from_form(form: dict[str, list[str]], current: AppConfig) -> AppConfi
             "reference_refresh_interval_seconds",
             current.reference_refresh_interval_seconds,
         ),
+        scheduler_enabled=_bool_value(form, "scheduler_enabled", current.scheduler_enabled),
+        global_excluded_values=current.global_excluded_values,
     )
 
 
@@ -327,6 +746,10 @@ def targets_from_form(form: dict[str, list[str]], current: AppConfig) -> list[QR
         name = _str_value(form, f"target_name_{index}", "").strip()
         base_url = _str_value(form, f"target_base_url_{index}", "").strip().rstrip("/")
         api_token = _str_value(form, f"target_api_token_{index}", "").strip()
+        if not api_token and index < len(current.qradar_targets):
+            # The token field is rendered blank for display (see password_field) —
+            # an empty submission means "keep the existing token", not "clear it".
+            api_token = current.qradar_targets[index].api_token
         if not name or not base_url:
             continue
         targets.append(
@@ -349,43 +772,72 @@ def targets_from_form(form: dict[str, list[str]], current: AppConfig) -> list[QR
     return targets or current.qradar_targets
 
 
-def rules_from_form(form: dict[str, list[str]], current: AppConfig) -> list[PublishRule]:
-    rules: list[PublishRule] = []
-    for index in range(_int_value(form, "rule_count", len(current.publish_rules))):
-        name = _str_value(form, f"rule_name_{index}", "").strip()
-        reference_set = _str_value(form, f"rule_reference_set_{index}", "").strip()
-        if not name or not reference_set:
-            continue
-        indicator_type = _choice_value(form, f"rule_indicator_type_{index}", {"ip", "domain"}, "ip")
-        rules.append(
-            PublishRule(
-                name=name,
-                indicator_type=indicator_type,
-                reference_set=reference_set,
-                target_name=_str_value(form, f"rule_target_name_{index}", "primary"),
-                enabled=_bool_value(form, f"rule_enabled_{index}", False),
-                min_confidence=_int_value(form, f"rule_min_confidence_{index}", 50),
-                min_source_matches=_int_value(form, f"rule_min_source_matches_{index}", 1),
-                source_names=form.get(f"rule_sources_{index}", []),
-                time_to_live=_str_value(form, f"rule_time_to_live_{index}", "7 days"),
-                timeout_type=_choice_value(
-                    form,
-                    f"rule_timeout_type_{index}",
-                    {"LAST_SEEN", "FIRST_SEEN"},
-                    "LAST_SEEN",
-                ),
+def update_custom_source(config: AppConfig, form: dict[str, list[str]]) -> AppConfig:
+    name = _str_value(form, "custom_source_name", "")
+    return replace(
+        config,
+        custom_sources=[
+            replace(
+                custom,
+                enabled=_bool_value(form, "custom_enabled", False),
+                weight=_int_value(form, "custom_weight", custom.weight),
+                interval_seconds=_int_value(form, "custom_interval", custom.interval_seconds),
             )
-        )
-    if form.get("add_rule", [""])[0] == "1":
-        rules.append(
-            PublishRule(
-                name=f"New rule {len(rules) + 1}",
-                indicator_type="ip",
-                reference_set=f"CTI_RULE_{len(rules) + 1}",
-                target_name=(current.qradar_targets[0].name if current.qradar_targets else "primary"),
-            )
-        )
-    return rules or current.publish_rules
+            if custom.name == name
+            else custom
+            for custom in config.custom_sources
+        ],
+    )
+
+
+def add_custom_source(config: AppConfig, form: dict[str, list[str]]) -> tuple[AppConfig, str]:
+    name = _str_value(form, "new_custom_name", "").strip()
+    url = _str_value(form, "new_custom_url", "").strip()
+    if not name or not url:
+        return config, "Özel besleme için isim ve URL gerekli."
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return config, "Besleme URL'i http:// veya https:// ile başlamalı."
+    taken_names = set(BUILTIN_SOURCES) | {custom.name for custom in config.custom_sources}
+    if name in taken_names:
+        return config, f"'{name}' adında bir kaynak zaten var."
+    new_custom = CustomSourceConfig(
+        name=name,
+        url=url,
+        format=_choice_value(form, "new_custom_format", {"plain", "csv", "json"}, "plain"),
+        indicator_hint=_choice_value(form, "new_custom_hint", {"ip", "domain"}, "ip"),
+        weight=_int_value(form, "new_custom_weight", 60),
+        interval_seconds=_int_value(form, "new_custom_interval", 3600),
+        json_list_path=_str_value(form, "new_custom_json_list_path", "").strip(),
+        json_value_path=_str_value(form, "new_custom_json_value_path", "").strip(),
+    )
+    updated = replace(config, custom_sources=[*config.custom_sources, new_custom])
+    return updated, f"'{name}' beslemesi eklendi."
+
+
+def delete_custom_source(config: AppConfig, name: str) -> AppConfig:
+    return replace(config, custom_sources=[custom for custom in config.custom_sources if custom.name != name])
+
+
+def test_custom_feed_fetch(form: dict[str, list[str]], verify_tls: bool) -> str:
+    url = _str_value(form, "new_custom_url", "").strip()
+    if not url:
+        return "Test etmeden önce bir URL girin."
+    probe = CustomSourceConfig(
+        name="test-fetch",
+        url=url,
+        format=_choice_value(form, "new_custom_format", {"plain", "csv", "json"}, "plain"),
+        indicator_hint=_choice_value(form, "new_custom_hint", {"ip", "domain"}, "ip"),
+        json_list_path=_str_value(form, "new_custom_json_list_path", "").strip(),
+        json_value_path=_str_value(form, "new_custom_json_value_path", "").strip(),
+    )
+    try:
+        records = SourceClient(timeout=15, verify_tls=verify_tls).fetch_custom(probe)
+    except Exception as exc:
+        return f"Test başarısız: {exc}"
+    if not records:
+        return "Bağlantı kuruldu ama 0 değer bulundu. Format ve (JSON ise) yol alanlarını kontrol edin."
+    sample = ", ".join(sorted({record.value for record in records})[:5])
+    return f"Test başarılı: {len(records)} değer bulundu. Örnek: {sample}"
 
 
 def apply_rule_action(form: dict[str, list[str]], config: AppConfig) -> AppConfig:
@@ -408,6 +860,13 @@ def apply_rule_action(form: dict[str, list[str]], config: AppConfig) -> AppConfi
                 enabled=True,
                 min_confidence=_int_value(form, "new_min_confidence", 80),
                 min_source_matches=_int_value(form, "new_min_source_matches", 1),
+                time_to_live=_str_value(form, "new_time_to_live", "7 days"),
+                timeout_type=_choice_value(
+                    form,
+                    "new_timeout_type",
+                    {"LAST_SEEN", "FIRST_SEEN"},
+                    "LAST_SEEN",
+                ),
             )
         )
     elif action == "delete_rule":
@@ -417,40 +876,66 @@ def apply_rule_action(form: dict[str, list[str]], config: AppConfig) -> AppConfi
     elif action == "save_rule":
         index = _zero_based_index(form, "rule_index", len(rules))
         if index is not None:
+            existing_rule = rules[index]
+            lifecycle_locked = existing_rule.reference_set_created
             rules[index] = PublishRule(
-                name=_str_value(form, "rule_name", rules[index].name),
-                indicator_type=_choice_value(form, "rule_indicator_type", {"ip", "domain"}, rules[index].indicator_type),
-                reference_set=_str_value(form, "rule_reference_set", rules[index].reference_set),
-                target_name=_str_value(form, "rule_target_name", rules[index].target_name),
-                enabled=_bool_value(form, "rule_enabled", rules[index].enabled),
-                min_confidence=_int_value(form, "rule_min_confidence", rules[index].min_confidence),
-                min_source_matches=_int_value(form, "rule_min_source_matches", rules[index].min_source_matches),
+                name=_str_value(form, "rule_name", existing_rule.name),
+                indicator_type=existing_rule.indicator_type
+                if lifecycle_locked
+                else _choice_value(form, "rule_indicator_type", {"ip", "domain"}, existing_rule.indicator_type),
+                reference_set=existing_rule.reference_set
+                if lifecycle_locked
+                else _str_value(form, "rule_reference_set", existing_rule.reference_set),
+                target_name=_str_value(form, "rule_target_name", existing_rule.target_name),
+                enabled=_bool_value(form, "rule_enabled", existing_rule.enabled),
+                min_confidence=_int_value(form, "rule_min_confidence", existing_rule.min_confidence),
+                min_source_matches=_int_value(form, "rule_min_source_matches", existing_rule.min_source_matches),
                 source_names=form.get("rule_sources", []),
-                time_to_live=_str_value(form, "rule_time_to_live", rules[index].time_to_live),
-                timeout_type=_choice_value(
+                time_to_live=existing_rule.time_to_live
+                if lifecycle_locked
+                else _str_value(form, "rule_time_to_live", existing_rule.time_to_live),
+                timeout_type=existing_rule.timeout_type
+                if lifecycle_locked
+                else _choice_value(
                     form,
                     "rule_timeout_type",
                     {"LAST_SEEN", "FIRST_SEEN"},
-                    rules[index].timeout_type,
+                    existing_rule.timeout_type,
                 ),
+                reference_set_created=existing_rule.reference_set_created,
+                excluded_values=existing_rule.excluded_values,
             )
     else:
         return config
 
-    return AppConfig(
-        qradar=config.qradar,
-        sources=config.sources,
-        qradar_targets=config.qradar_targets,
-        publish_rules=rules,
-        poll_interval_seconds=config.poll_interval_seconds,
-        output_dir=config.output_dir,
-        min_confidence=config.min_confidence,
-        ip_min_source_matches=config.ip_min_source_matches,
-        domain_min_source_matches=config.domain_min_source_matches,
-        publish_mode=config.publish_mode,
-        file_output_path=config.file_output_path,
-        reference_refresh_interval_seconds=config.reference_refresh_interval_seconds,
+    # replace(), not a field-by-field AppConfig(...) reconstruction — the
+    # latter silently drops any field not explicitly listed (bit twice now:
+    # custom_sources pre-dated this fix, global_excluded_values inherited
+    # the same gap the day it was added). replace() carries every field
+    # forward automatically, including ones added in the future.
+    return replace(config, publish_rules=rules)
+
+
+def add_rule_from_filter(config: AppConfig, form: dict[str, list[str]]) -> tuple[AppConfig, str]:
+    name = _str_value(form, "new_rule_name", "").strip()
+    reference_set = _str_value(form, "new_reference_set", "").strip()
+    indicator_type = _choice_value(form, "filter_type", {"ip", "domain"}, "ip")
+    if not name or not reference_set:
+        return config, "Kural adı ve referans seti gerekli."
+    rule = PublishRule(
+        name=name,
+        indicator_type=indicator_type,
+        reference_set=reference_set,
+        target_name=_str_value(
+            form, "new_target_name", config.qradar_targets[0].name if config.qradar_targets else "primary"
+        ),
+        enabled=True,
+        min_source_matches=_int_value(form, "filter_min_count", 1),
+        source_names=[s for s in _str_value(form, "filter_sources", "").split(",") if s],
+        time_to_live=_str_value(form, "new_time_to_live", "7 days"),
     )
+    updated = replace(config, publish_rules=[*config.publish_rules, rule])
+    return updated, f"'{name}' kuralı CTI Verisi filtresinden oluşturuldu."
 
 
 def _zero_based_index(form: dict[str, list[str]], name: str, item_count: int) -> int | None:
@@ -470,18 +955,22 @@ def _safe_int(value: str, default: int) -> int:
         return default
 
 
+def _dom_safe_id(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", value)
+
+
 def rule_action_message(action: str) -> str:
     return {
-        "add_rule": "Reference set rule created",
-        "delete_rule": "Reference set rule deleted",
-        "save_rule": "Reference set rule saved",
-    }.get(action, "Rule configuration updated")
+        "add_rule": "Kural oluşturuldu",
+        "delete_rule": "Kural silindi",
+        "save_rule": "Kural kaydedildi",
+    }.get(action, "Kural güncellendi")
 
 
 def refresh_message(config: AppConfig, rule: PublishRule) -> str:
     if config.publish_mode == "qradar":
-        return f"Refreshed {rule.reference_set} from QRadar"
-    return f"Refreshed {rule.reference_set} from local file output"
+        return f"{rule.reference_set} QRadar'dan güncellendi"
+    return f"{rule.reference_set} yerel dosyadan güncellendi"
 
 
 def _str_value(form: dict[str, list[str]], name: str, default: str) -> str:
@@ -507,7 +996,104 @@ def _bool_value(form: dict[str, list[str]], name: str, default: bool) -> bool:
     return form.get(name, ["off"])[0] == "on"
 
 
+def auto_sync_loop(config_path: Path) -> None:
+    import time
+
+    from qradar_cti_sync.publisher import FilePublisher, MultiQRadarPublisher
+    from qradar_cti_sync.sync import run_sync_cycle
+
+    while True:
+        try:
+            config = load_or_default_config(config_path)
+            if not config.scheduler_enabled:
+                time.sleep(60)
+                continue
+            source_client = SourceClient(verify_tls=config.qradar.verify_tls)
+
+            if config.publish_mode == "qradar":
+                publisher = MultiQRadarPublisher.from_config(config)
+            else:
+                publisher = FilePublisher()
+
+            def _on_aggregated(aggregated: dict, config=config) -> None:
+                write_scan_snapshot(
+                    config, list(aggregated.get("ip", {}).values()), list(aggregated.get("domain", {}).values())
+                )
+
+            state_payload = run_sync_cycle(
+                config, source_client, publisher, dry_run=False, on_aggregated=_on_aggregated
+            )
+            if config.publish_mode == "qradar":
+                published_rule_names = {
+                    rule_name
+                    for rule_name, count in state_payload.get("publish_rule_counts", {}).items()
+                    if count
+                }
+                if any(
+                    rule.name in published_rule_names and not rule.reference_set_created
+                    for rule in config.publish_rules
+                ):
+                    apply_config_update(
+                        config_path,
+                        lambda fresh: mark_reference_sets_created(fresh, published_rule_names),
+                    )
+            time.sleep(max(60, config.poll_interval_seconds))
+        except Exception as e:
+            print(f"Background sync error: {e}")
+            time.sleep(60)
+
+
+_BACKUP_INTERVAL_SECONDS = 24 * 3600
+_BACKUP_KEEP_COUNT = 30
+
+
+def _backups_enabled() -> bool:
+    return os.environ.get("QRADAR_CTI_SYNC_BACKUP_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _backup_dir() -> Path:
+    return Path(os.environ.get("QRADAR_CTI_SYNC_BACKUP_DIR", "backups"))
+
+
+def backup_config_once(config_path: Path) -> Path | None:
+    if not config_path.exists():
+        return None
+    backup_dir = _backup_dir()
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    destination = backup_dir / f"{config_path.stem}-{stamp}{config_path.suffix}"
+    with _CONFIG_LOCK:
+        shutil.copy2(config_path, destination)
+    _prune_old_backups(backup_dir, config_path)
+    return destination
+
+
+def _prune_old_backups(backup_dir: Path, config_path: Path) -> None:
+    # Filenames are "{stem}-{UTC timestamp}{suffix}" -- lexicographic sort
+    # equals chronological sort, so this needs no timestamp parsing.
+    pattern = f"{config_path.stem}-*{config_path.suffix}"
+    backups = sorted(backup_dir.glob(pattern), key=lambda p: p.name)
+    excess = len(backups) - _BACKUP_KEEP_COUNT
+    for stale in backups[: max(0, excess)]:
+        stale.unlink(missing_ok=True)
+
+
+def config_backup_loop(config_path: Path) -> None:
+    while True:
+        try:
+            backup_config_once(config_path)
+        except Exception as e:
+            print(f"Background backup error: {e}")
+        time.sleep(_BACKUP_INTERVAL_SECONDS)
+
+
 def run_web_server(config_path: Path, host: str, port: int) -> None:
+    sync_thread = threading.Thread(target=auto_sync_loop, args=(config_path,), daemon=True)
+    sync_thread.start()
+    if _backups_enabled():
+        backup_thread = threading.Thread(target=config_backup_loop, args=(config_path,), daemon=True)
+        backup_thread.start()
+
     class Handler(WebHandler):
         app_config_path = config_path
 
@@ -516,389 +1102,38 @@ def run_web_server(config_path: Path, host: str, port: int) -> None:
     server.serve_forever()
 
 
-class WebHandler(BaseHTTPRequestHandler):
-    app_config_path = Path("config/qradar_cti_sync.json")
-
-    def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path != "/":
-            self.send_error(404)
-            return
-        query = parse_qs(parsed.query)
-        tab = query.get("tab", ["overview"])[0]
-        selected_set = query.get("set", [""])[0]
-        selected_rule = query.get("rule", ["0"])[0]
-        search = query.get("q", [""])[0]
-        config = load_or_default_config(self.app_config_path)
-        reference_content = None
-        if tab == "sets":
-            reference_content = load_reference_set_content(
-                config,
-                selected_reference_rule(config, selected_set or None),
-            )
-        self._send_html(
-            render_page(
-                config,
-                tab=tab,
-                reference_content=reference_content,
-                selected_rule_index=_safe_int(selected_rule, 0),
-                reference_search=search,
-            )
-        )
-
-    def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", "0"))
-        form = parse_qs(self.rfile.read(length).decode("utf-8"))
-        current = load_or_default_config(self.app_config_path)
-        config = config_from_form(form, current)
-        action = form.get("action", ["preview"])[0]
-        tab = form.get("tab", ["overview"])[0]
-        selected_rule_index = _safe_int(form.get("rule_index", ["0"])[0], 0)
-        reference_search = _str_value(form, "reference_search", "")
-
-        message = ""
-        preview: PreviewResult | None = None
-        reference_content: ReferenceSetContent | None = None
-        if action in {"add_rule", "delete_rule", "save_rule"}:
-            config = apply_rule_action(form, config)
-            save_config(config, self.app_config_path)
-            message = rule_action_message(action)
-            tab = "rules"
-            if action == "delete_rule":
-                selected_rule_index = max(0, min(selected_rule_index, len(config.publish_rules) - 1))
-            elif action == "add_rule":
-                selected_rule_index = max(0, len(config.publish_rules) - 1)
-        if action in {"save", "preview", "publish_file", "publish_qradar"}:
-            save_config(config, self.app_config_path)
-            message = f"Configuration saved to {self.app_config_path}"
-        if action in {"preview", "publish_file", "publish_qradar"}:
-            preview = collect_preview(config, SourceClient(verify_tls=config.qradar.verify_tls))
-        if action in {"publish_file", "publish_qradar"} and preview:
-            rule_matches = {
-                rule_name: {item.value: item for item in items}
-                for rule_name, items in preview.rule_matches.items()
-            }
-            try:
-                if action == "publish_qradar":
-                    ip_count, domain_count = MultiQRadarPublisher.from_config(config).publish_rules(config, rule_matches)
-                    message = f"Published {ip_count} IP and {domain_count} domain indicators to QRadar"
-                else:
-                    ip_count, domain_count = FilePublisher().publish_rules(config, rule_matches)
-                    message = f"Published {ip_count} IP and {domain_count} domain indicators to {config.file_output_path}"
-            except Exception as exc:
-                message = str(exc)
-        if action in {"delete_reference_value", "refresh_reference_set"}:
-            reference_set = _str_value(form, "reference_set", "")
-            value = _str_value(form, "reference_value", "")
-            rule = selected_reference_rule(config, reference_set)
-            if action == "delete_reference_value" and rule and value:
-                try:
-                    message = delete_reference_value(config, rule, value)
-                except Exception as exc:
-                    message = str(exc)
-            elif action == "refresh_reference_set" and rule:
-                message = refresh_message(config, rule)
-            if rule:
-                reference_content = load_reference_set_content(config, rule)
-            tab = "sets"
-
-        if action in {"preview", "publish_file", "publish_qradar"}:
-            tab = "preview"
-        if tab == "sets" and reference_content is None:
-            reference_content = load_reference_set_content(
-                config,
-                selected_reference_rule(config, form.get("reference_set", [""])[0] or None),
-            )
-
-        self._send_html(
-            render_page(
-                config,
-                preview=preview,
-                message=message,
-                tab=tab,
-                reference_content=reference_content,
-                selected_rule_index=selected_rule_index,
-                reference_search=reference_search,
-            )
-        )
-
-    def _send_html(self, body: str) -> None:
-        encoded = body.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        self.wfile.write(encoded)
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return
-
-
-def render_page(
-    config: AppConfig,
-    preview: PreviewResult | None = None,
-    reference_content: ReferenceSetContent | None = None,
-    message: str = "",
-    tab: str = "overview",
-    selected_rule_index: int = 0,
-    reference_search: str = "",
-) -> str:
-    tabs = {"overview", "sets", "rules", "sources", "publishing", "preview"}
-    active_tab = tab if tab in tabs else "overview"
-    active_panel = render_active_panel(
-        config,
-        preview,
-        reference_content,
-        active_tab,
-        selected_rule_index,
-        reference_search,
-    )
-    auto_refresh = ""
-    if active_tab == "sets":
-        auto_refresh = f"""
-  <meta http-equiv="refresh" content="{config.reference_refresh_interval_seconds}">"""
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  {auto_refresh}
-  <title>QRadar CTI Sync</title>
-  <style>{CSS}</style>
-</head>
-<body>
-  <div class="app">
-    <aside class="sidebar">
-      <div class="brand">
-        <span class="brand-mark">CTI</span>
-        <div>
-          <strong>QRadar Sync</strong>
-          <span>Reference set manager</span>
-        </div>
-      </div>
-      <nav>
-        {nav_item("overview", "Overview", active_tab)}
-        {nav_item("sets", "Reference Sets", active_tab)}
-        {nav_item("rules", "Rules", active_tab)}
-        {nav_item("sources", "Sources", active_tab)}
-        {nav_item("publishing", "Publishing", active_tab)}
-        {nav_item("preview", "Preview", active_tab)}
-      </nav>
-      <div class="sidebar-foot">
-        <span>{enabled_source_count(config)} sources enabled</span>
-        <span>{html.escape(config.publish_mode)} mode</span>
-      </div>
-    </aside>
-
-    <main class="workspace">
-      <header class="topbar">
-        <div>
-          <p class="eyebrow">Midnight command center</p>
-          <h1>{page_title(active_tab)}</h1>
-        </div>
-        <div class="status">{html.escape(message or status_text(config))}</div>
-      </header>
-      {active_panel}
-    </main>
-  </div>
-</body>
-</html>"""
-
-
-def render_active_panel(
-    config: AppConfig,
-    preview: PreviewResult | None,
-    reference_content: ReferenceSetContent | None,
-    tab: str,
-    selected_rule_index: int,
-    reference_search: str,
-) -> str:
-    if tab == "sets":
-        return render_reference_sets_panel(config, reference_content, reference_search)
-    if tab == "sources":
-        return render_sources_panel(config)
-    if tab == "rules":
-        return render_rules_panel(config, selected_rule_index)
-    if tab == "publishing":
-        return render_publishing_panel(config)
-    if tab == "preview":
-        return render_preview_panel(config, preview)
-    return render_overview_panel(config)
-
-
-def nav_item(tab: str, label: str, active_tab: str) -> str:
-    active = "active" if tab == active_tab else ""
-    return f"<a class=\"nav-item {active}\" href=\"/?tab={tab}\">{html.escape(label)}</a>"
-
-
-def page_title(tab: str) -> str:
-    return {
-        "overview": "Reference set overview",
-        "sets": "Managed reference sets",
-        "sources": "Source selection",
-        "rules": "Reference set rules",
-        "publishing": "Publishing target",
-        "preview": "IOC preview",
-    }[tab]
-
-
-def status_text(config: AppConfig) -> str:
-    return (
-        f"{enabled_rule_count(config)} publish rules, "
-        f"{len(config.qradar_targets)} QRadar targets, "
-        f"{enabled_source_count(config)} feeds selected"
-    )
-
-
 def enabled_source_count(config: AppConfig) -> int:
-    return sum(1 for source in config.sources if source.enabled)
+    # Excludes sources whose name is no longer in BUILTIN_SOURCES (removed or
+    # renamed catalog entries) — those linger in a saved config but the
+    # Beslemeler screen never shows them, so counting them would report more
+    # "enabled" feeds than an operator can actually see or turn off.
+    builtin = sum(1 for source in config.sources if source.enabled and source.name in BUILTIN_SOURCES)
+    custom = sum(1 for custom in config.custom_sources if custom.enabled)
+    return builtin + custom
 
 
 def enabled_rule_count(config: AppConfig) -> int:
     return sum(1 for rule in config.publish_rules if rule.enabled)
 
 
-def render_overview_panel(config: AppConfig) -> str:
-    reference_rows = "".join(render_reference_set_summary(rule) for rule in managed_reference_rules(config))
-    return f"""
-    <section class="panel-stack">
-      <div class="metric-grid">
-        <div class="metric"><span>Sources</span><strong>{enabled_source_count(config)}</strong></div>
-        <div class="metric"><span>Managed sets</span><strong>{enabled_rule_count(config)}</strong></div>
-        <div class="metric"><span>QRadar targets</span><strong>{len(config.qradar_targets)}</strong></div>
-        <div class="metric"><span>Publish mode</span><strong>{html.escape(config.publish_mode)}</strong></div>
-      </div>
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Reference set portfolio</h2>
-          <a class="inline-action" href="/?tab=sets">Open managed sets</a>
-        </div>
-        <div class="reference-summary">{reference_rows or "<p class=\"muted\">No enabled reference set rules.</p>"}</div>
-      </section>
-    </section>"""
+def locked_rule_count(config: AppConfig) -> int:
+    return sum(1 for rule in config.publish_rules if rule.enabled and rule.reference_set_created)
 
 
-def render_reference_set_summary(rule: PublishRule) -> str:
-    confidence_band = confidence_label(rule.min_confidence)
-    return f"""
-    <a class="reference-tile" href="/?tab=sets&amp;set={html.escape(rule.reference_set)}">
-      <div>
-        <strong>{html.escape(rule.reference_set)}</strong>
-        <span>{html.escape(rule.name)}</span>
-      </div>
-      <div class="reference-meta">
-        <span>{html.escape(rule.indicator_type.upper())}</span>
-        <span>{html.escape(confidence_band)}</span>
-        <span>{rule.min_source_matches}+ sources</span>
-      </div>
-    </a>"""
+def draft_rule_count(config: AppConfig) -> int:
+    return sum(1 for rule in config.publish_rules if rule.enabled and not rule.reference_set_created)
 
 
-def render_reference_sets_panel(
-    config: AppConfig,
-    content: ReferenceSetContent | None,
-    search: str,
-) -> str:
-    selected_name = content.rule.reference_set if content else ""
-    cards = "".join(
-        render_reference_set_card(rule, selected_name)
-        for rule in managed_reference_rules(config)
-    )
-    detail = render_reference_set_detail(config, content, search)
-    return f"""
-    <section class="set-layout">
-      <div class="panel-stack">
-        <section class="panel">
-          <div class="panel-head">
-            <h2>Managed reference sets</h2>
-            <a class="inline-action" href="/?tab=rules">Edit rules</a>
-          </div>
-          <p class="panel-note">QRadar mode reads the live reference set from QRadar. File mode reads the local publish file. This page auto-refreshes every {config.reference_refresh_interval_seconds} seconds.</p>
-          <div class="set-list">{cards or "<p class=\"muted\">Create and enable a rule to manage a reference set.</p>"}</div>
-        </section>
-      </div>
-      {detail}
-    </section>"""
+def load_last_run_state(config: AppConfig) -> dict:
+    return load_state(Path(config.output_dir) / "last_run.json")
 
 
-def render_reference_set_card(rule: PublishRule, selected_name: str) -> str:
-    active = "active" if rule.reference_set == selected_name else ""
-    source_scope = ", ".join(rule.source_names) if rule.source_names else "all selected feeds"
-    return f"""
-    <a class="set-card {active}" href="/?tab=sets&amp;set={html.escape(rule.reference_set)}">
-      <div class="set-card-main">
-        <span class="set-type">{html.escape(rule.indicator_type.upper())}</span>
-        <strong>{html.escape(rule.reference_set)}</strong>
-      </div>
-      <div class="summary-list tight">
-        <div><span>Band</span><strong>{html.escape(confidence_label(rule.min_confidence))}</strong></div>
-        <div><span>Confidence</span><strong>{rule.min_confidence}+</strong></div>
-        <div><span>Source matches</span><strong>{rule.min_source_matches}+</strong></div>
-        <div><span>Target</span><strong>{html.escape(rule.target_name)}</strong></div>
-        <div><span>Feed scope</span><strong>{html.escape(source_scope)}</strong></div>
-      </div>
-    </a>"""
+def target_is_configured(target: QRadarTargetConfig) -> bool:
+    return bool(target.base_url) and "example" not in target.base_url and target.api_token != "REPLACE_ME"
 
 
-def render_reference_set_detail(
-    config: AppConfig,
-    content: ReferenceSetContent | None,
-    search: str,
-) -> str:
-    if content is None:
-        return """
-        <section class="panel">
-          <div class="panel-head"><h2>Reference set contents</h2></div>
-          <p class="muted">Select a managed reference set to inspect its current values.</p>
-        </section>"""
-    visible_rows = filter_reference_rows(content.rows, search)
-    rows = "".join(render_reference_value_row(content.rule.reference_set, row, search) for row in visible_rows[:200])
-    if not rows:
-        rows = "<tr><td colspan=\"5\" class=\"muted\">No values found in this reference set.</td></tr>"
-    error = f"<p class=\"error-text\">{html.escape(content.error)}</p>" if content.error else ""
-    visible_note = ""
-    if content.total_count > len(visible_rows):
-        visible_note = f"<p class=\"muted\">Showing {min(len(visible_rows), 200)} of {content.total_count} values. Search filters the loaded values.</p>"
-    mode_label = "QRadar live" if config.publish_mode == "qradar" else "Local file"
-    return f"""
-    <section class="panel">
-      <div class="panel-head">
-        <div>
-          <h2>{html.escape(content.rule.reference_set)}</h2>
-          <p class="panel-subtitle">{html.escape(content.rule.name)} - {html.escape(mode_label)} - {html.escape(content.source)}</p>
-        </div>
-        <div class="button-row">
-          <form method="post" class="inline-form">
-            <input type="hidden" name="tab" value="sets">
-            <input type="hidden" name="action" value="refresh_reference_set">
-            <input type="hidden" name="reference_set" value="{html.escape(content.rule.reference_set)}">
-            <button type="submit" class="ghost-button">Refresh now</button>
-          </form>
-          <a class="inline-action" href="/?tab=preview">Preview publish output</a>
-        </div>
-      </div>
-      <div class="metrics compact-metrics">
-        <div><strong>{content.total_count}</strong><span>current values</span></div>
-        <div><strong>{html.escape(content.rule.indicator_type.upper())}</strong><span>type</span></div>
-        <div><strong>{content.rule.min_confidence}+</strong><span>confidence</span></div>
-        <div><strong>{content.rule.min_source_matches}+</strong><span>source matches</span></div>
-      </div>
-      <form method="get" class="search-row">
-        <input type="hidden" name="tab" value="sets">
-        <input type="hidden" name="set" value="{html.escape(content.rule.reference_set)}">
-        <label class="field">
-          <span>Search indicators</span>
-          <input type="search" name="q" value="{html.escape(search)}" placeholder="Filter IP, domain, or source">
-        </label>
-        <button type="submit">Search</button>
-      </form>
-      {error}
-      {visible_note}
-      <table>
-        <thead><tr><th>Indicator</th><th>Source</th><th>First seen</th><th>Last seen</th><th>Action</th></tr></thead>
-        <tbody>{rows}</tbody>
-      </table>
-    </section>"""
+def ready_target_count(config: AppConfig) -> int:
+    return sum(1 for target in config.qradar_targets if target_is_configured(target))
 
 
 def filter_reference_rows(rows: list[ReferenceSetRow], search: str) -> list[ReferenceSetRow]:
@@ -912,993 +1147,2567 @@ def filter_reference_rows(rows: list[ReferenceSetRow], search: str) -> list[Refe
     ]
 
 
-def render_reference_value_row(reference_set: str, row: ReferenceSetRow, search: str) -> str:
+def publishable_values(preview: PreviewResult, indicator_type: str) -> set[str]:
+    return {
+        item.value
+        for items in preview.rule_matches.values()
+        for item in items
+        if item.indicator_type == indicator_type
+    }
+
+
+def relative_time_label(epoch: float | int | None) -> str:
+    if not epoch:
+        return "hiç"
+    elapsed = int(time.time()) - int(epoch)
+    if elapsed < 60:
+        return "az önce"
+    if elapsed < 3600:
+        return f"{elapsed // 60} dakika önce"
+    if elapsed < 86400:
+        return f"{elapsed // 3600} saat önce"
+    return f"{elapsed // 86400} gün önce"
+
+
+LARGE_PUBLISH_BATCH_THRESHOLD = 10_000
+
+TAB_TITLES = {
+    "panel": "Panel",
+    "beslemeler": "Beslemeler",
+    "cti-verisi": "CTI Verisi",
+    "kurallar": "Kurallar",
+    "yayinla": "Gözden Geçir ve Yayınla",
+    "referans-setleri": "Referans Setleri",
+    "gelismis": "Gelişmiş",
+    "audit": "Audit",
+}
+TAB_KEYS = list(TAB_TITLES)
+
+
+def handle_post_action(
+    form: dict[str, list[str]], params: dict[str, str], config_path: Path
+) -> tuple[AppConfig, str, str, PreviewResult | None]:
+    current = load_or_default_config(config_path)
+    config = config_from_form(form, current)
+    action = params.get("action", "")
+    tab = params.get("tab", "panel")
+    message = ""
+    preview: PreviewResult | None = None
+
+    if action in {"add_rule", "delete_rule", "save_rule"}:
+        config = apply_rule_action(form, config)
+        with _CONFIG_LOCK:
+            save_config(config, config_path)
+        message = rule_action_message(action)
+        tab = "kurallar"
+
+    elif action == "add_rule_from_filter":
+        config, message = add_rule_from_filter(config, form)
+        with _CONFIG_LOCK:
+            save_config(config, config_path)
+        tab = "kurallar"
+
+    elif action in {"add_custom_source", "delete_custom_source", "update_custom_source"}:
+        if action == "add_custom_source":
+            config, message = add_custom_source(config, form)
+        elif action == "update_custom_source":
+            name = params.get("custom_source_name", "")
+            config = update_custom_source(config, form)
+            message = f"'{name}' güncellendi" if name else "Besleme seçilmedi"
+        else:
+            name = params.get("custom_source_name", "")
+            config = delete_custom_source(config, name)
+            message = f"'{name}' kaldırıldı" if name else "Besleme seçilmedi"
+        with _CONFIG_LOCK:
+            save_config(config, config_path)
+        tab = "beslemeler"
+
+    elif action == "test_custom_feed":
+        message = test_custom_feed_fetch(form, config.qradar.verify_tls)
+        tab = "beslemeler"
+
+    elif action == "save_sources":
+        with _CONFIG_LOCK:
+            save_config(config, config_path)
+        message = "Besleme ayarları kaydedildi"
+        tab = "beslemeler"
+
+    elif action == "save_targets" or "add_target" in params:
+        with _CONFIG_LOCK:
+            save_config(config, config_path)
+        message = "QRadar hedefleri kaydedildi"
+        tab = "gelismis"
+
+    elif action == "save_scheduler":
+        with _CONFIG_LOCK:
+            save_config(config, config_path)
+        message = "Zamanlayıcı ayarı kaydedildi"
+        tab = "gelismis"
+
+    elif action == "add_global_excluded_value":
+        value = params.get("global_value", "").strip()
+        if value:
+            config = apply_config_update(config_path, lambda fresh: add_global_excluded_value(fresh, value))
+            message = f"{value} artık hiçbir kuralda yayınlanmayacak"
+        else:
+            message = "Değer boş olamaz"
+
+    elif action == "remove_global_excluded_value":
+        value = params.get("global_value", "")
+        config = apply_config_update(config_path, lambda fresh: remove_global_excluded_value(fresh, value))
+        message = f"{value} dışlama listesinden çıkarıldı" if value else "Değer bulunamadı"
+
+    elif action in {"tara", "publish_file", "publish_qradar"}:
+        with _CONFIG_LOCK:
+            save_config(config, config_path)
+        preview = collect_preview(config, SourceClient(verify_tls=config.qradar.verify_tls))
+        save_scan_snapshot(config, preview)
+        message = "Tarama tamamlandı"
+        if action in {"publish_file", "publish_qradar"}:
+            rule_matches = {
+                rule_name: {item.value: item for item in items}
+                for rule_name, items in preview.rule_matches.items()
+            }
+            try:
+                if action == "publish_qradar":
+                    if not _bool_value(form, "qradar_publish_confirm", False):
+                        message = "Gönderim yapılmadı. Önce kapsamı gözden geçirip onaylayın."
+                    else:
+                        ip_count, domain_count = MultiQRadarPublisher.from_config(config).publish_rules(
+                            config, rule_matches
+                        )
+                        published_rule_names = {
+                            rule.name
+                            for rule in config.publish_rules
+                            if rule.enabled and rule_matches.get(rule.name)
+                        }
+                        config = apply_config_update(
+                            config_path,
+                            lambda fresh: mark_reference_sets_created(fresh, published_rule_names),
+                        )
+                        message = f"{ip_count} IP ve {domain_count} domain QRadar'a gönderildi"
+                else:
+                    ip_count, domain_count = FilePublisher().publish_rules(config, rule_matches)
+                    message = f"{ip_count} IP ve {domain_count} domain dosyaya yazıldı ({config.file_output_path})"
+            except Exception as exc:
+                message = str(exc)
+        if tab not in {"yayinla", "cti-verisi"}:
+            tab = "yayinla"
+
+    elif action in {
+        "add_reference_values",
+        "delete_reference_value",
+        "refresh_reference_set",
+        "restore_excluded_value",
+    }:
+        reference_set = params.get("reference_set", "")
+        value = params.get("reference_value", "")
+        raw_values = params.get("reference_values", "")
+        rule = selected_reference_rule(config, reference_set)
+        if action == "add_reference_values" and rule and raw_values:
+            try:
+                message = add_reference_values(config, rule, raw_values)
+            except Exception as exc:
+                message = str(exc)
+        elif action == "delete_reference_value" and rule and value:
+            try:
+                message = delete_reference_value(config, rule, value)
+                config = apply_config_update(
+                    config_path, lambda fresh: add_excluded_value(fresh, rule.name, value)
+                )
+            except Exception as exc:
+                message = str(exc)
+        elif action == "restore_excluded_value" and rule and value:
+            config = apply_config_update(
+                config_path, lambda fresh: remove_excluded_value(fresh, rule.name, value)
+            )
+            message = f"{value} artık yeniden yayınlanabilir"
+        elif action == "refresh_reference_set" and rule:
+            message = refresh_message(config, rule)
+            if config.publish_mode == "qradar":
+                content = load_reference_set_content(config, rule)
+                if content and not content.error:
+                    config = apply_config_update(
+                        config_path, lambda fresh: mark_reference_sets_created(fresh, {rule.name})
+                    )
+        # "Hariç tutulanlar" (excluded values) is shown on both Kurallar and
+        # Referans Setleri, so restoring one should return to wherever the
+        # operator submitted the form from; the other reference-set actions
+        # (add/delete a value, refresh) only exist on Referans Setleri.
+        if action != "restore_excluded_value":
+            tab = "referans-setleri"
+
+    else:
+        with _CONFIG_LOCK:
+            save_config(config, config_path)
+        if not message:
+            message = "Kaydedildi"
+
+    return config, tab, message, preview
+
+
+def render_tab_panel(
+    config: AppConfig, tab: str, params: dict[str, str], preview: PreviewResult | None
+) -> str:
+    if tab == "beslemeler":
+        return render_beslemeler_tab(config, params)
+    if tab == "cti-verisi":
+        return render_cti_verisi_tab(config, params)
+    if tab == "kurallar":
+        return render_kurallar_tab(config, params)
+    if tab == "yayinla":
+        return render_yayinla_tab(config, params, preview)
+    if tab == "referans-setleri":
+        return render_referans_setleri_tab(config, params)
+    if tab == "gelismis":
+        return render_gelismis_tab(config, params)
+    if tab == "audit":
+        return render_audit_tab(config, params)
+    return render_panel_tab(config)
+
+
+class WebHandler(BaseHTTPRequestHandler):
+    app_config_path = Path("config/qradar_cti_sync.json")
+
+    def _is_ajax(self) -> bool:
+        return self.headers.get("X-SOC-Fetch") == "1"
+
+    def _session_token(self) -> str | None:
+        cookie_header = self.headers.get("Cookie", "")
+        for part in cookie_header.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == _SESSION_COOKIE_NAME:
+                return value or None
+        return None
+
+    def _is_authenticated(self) -> bool:
+        if not _ui_password():
+            return True
+        return _session_is_valid(self._session_token())
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/logout":
+            actor = _session_username(self._session_token()) or "-"
+            _clear_session(self._session_token())
+            append_audit_entry(load_or_default_config(self.app_config_path), actor, "logout", "Çıkış yapıldı")
+            self.send_response(302)
+            self.send_header("Location", "/")
+            self.send_header(
+                "Set-Cookie", f"{_SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+            )
+            self.end_headers()
+            return
+        if not self._is_authenticated():
+            self._send_html(render_login_page())
+            return
+        if parsed.path != "/":
+            self.send_error(404)
+            return
+        query = parse_qs(parsed.query)
+        params = {key: values[0] for key, values in query.items()}
+        tab = params.get("tab", "panel")
+        if tab not in TAB_KEYS:
+            tab = "panel"
+        config = load_or_default_config(self.app_config_path)
+        panel_html = render_tab_panel(config, tab, params, None)
+        self._respond(config, tab, panel_html, "")
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        form = parse_qs(self.rfile.read(length).decode("utf-8"))
+        parsed = urlparse(self.path)
+        if parsed.path == "/login":
+            submitted_username = _str_value(form, "username", "")
+            submitted_password = _str_value(form, "password", "")
+            expected_username = _ui_username()
+            expected_password = _ui_password()
+            username_ok = hmac.compare_digest(submitted_username, expected_username)
+            password_ok = bool(expected_password) and hmac.compare_digest(submitted_password, expected_password)
+            audit_config = load_or_default_config(self.app_config_path)
+            if username_ok and password_ok:
+                token = _create_session(submitted_username)
+                append_audit_entry(audit_config, submitted_username, "login", "Giriş başarılı")
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header(
+                    "Set-Cookie", f"{_SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax"
+                )
+                self.end_headers()
+            else:
+                append_audit_entry(
+                    audit_config, submitted_username or "-", "login_failed", "Kullanıcı adı veya şifre hatalı"
+                )
+                self._send_html(render_login_page(error="Kullanıcı adı veya şifre hatalı"))
+            return
+        if not self._is_authenticated():
+            self._send_html(render_login_page())
+            return
+        params = {key: values[0] for key, values in form.items()}
+        config, tab, message, preview = handle_post_action(form, params, self.app_config_path)
+        # "+ Hedef ekle" submits add_target=1 with no action= field (a second
+        # submit button in the targets form) -- mirror handle_post_action's
+        # own dispatch condition so this doesn't silently go unlogged.
+        action = params.get("action", "") or ("add_target" if "add_target" in params else "")
+        if action:
+            actor = _session_username(self._session_token()) or "-"
+            append_audit_entry(config, actor, action, message)
+        if tab not in TAB_KEYS:
+            tab = "panel"
+        panel_html = render_tab_panel(config, tab, params, preview)
+        self._respond(config, tab, panel_html, message)
+
+    def _respond(self, config: AppConfig, tab: str, panel_html: str, message: str) -> None:
+        if self._is_ajax():
+            self._send_json({"tab": tab, "message": message, "panel_html": panel_html})
+        else:
+            self._send_html(render_page(config, tab, panel_html, message))
+
+    def _send_html(self, body: str) -> None:
+        encoded = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def _send_json(self, payload: dict) -> None:
+        encoded = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+
+def render_login_page(error: str = "") -> str:
+    error_html = f'<div class="login-error">{html.escape(error)}</div>' if error else ""
+    return f"""<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QRadar CTI Sync — Giriş</title>
+  <style>{CSS}</style>
+</head>
+<body class="login-body">
+  <div class="login-card">
+    <div class="login-logo">
+      <span class="login-logo-text">QRadar CTI Sync</span>
+    </div>
+    <div class="login-title">Operatör girişi</div>
+    <div class="login-sub">Bu ekran QRadar referans setlerine yazma erişimini yönetir.</div>
+    {error_html}
+    <form method="post" action="/login">
+      <div class="form-group">
+        <label class="form-label">Kullanıcı adı</label>
+        <input class="form-input" type="text" name="username" autocomplete="username" autofocus>
+      </div>
+      <div class="form-group">
+        <label class="form-label">Şifre</label>
+        <input class="form-input" type="password" name="password" autocomplete="current-password">
+      </div>
+      <div style="margin-top:14px">
+        <button type="submit" class="btn btn-primary" style="width:100%">Giriş yap</button>
+      </div>
+    </form>
+  </div>
+</body>
+</html>"""
+
+
+def nav_item(tab: str, active_tab: str) -> str:
+    active = " active" if tab == active_tab else ""
+    return (
+        f'<button class="nav-btn{active}" data-tab="{tab}" type="button">'
+        f"<span>{html.escape(TAB_TITLES[tab])}</span></button>"
+    )
+
+
+def render_page(config: AppConfig, active_tab: str, panel_html: str, message: str) -> str:
+    daily_flow = ["panel", "beslemeler", "cti-verisi", "kurallar", "yayinla", "referans-setleri"]
+    nav_html = "".join(nav_item(tab, active_tab) for tab in daily_flow)
+    gelismis_html = nav_item("gelismis", active_tab)
+    audit_html = nav_item("audit", active_tab)
+    sections = "".join(
+        f'<section id="tab-{tab}" class="tab-panel{" active" if tab == active_tab else ""}">'
+        f'{panel_html if tab == active_tab else ""}'
+        "</section>"
+        for tab in TAB_KEYS
+    )
+    logout_html = (
+        '<button class="nav-btn" type="button" onclick="location.href=\'/logout\'"><span>Çıkış yap</span></button>'
+        if _ui_password()
+        else ""
+    )
+    return f"""<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QRadar CTI Sync</title>
+  <style>{CSS}</style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="sidebar-logo">
+        <svg class="sidebar-logo-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 2.2 4.5 5v6.1c0 5.1 3.3 9.1 7.5 10.7 4.2-1.6 7.5-5.6 7.5-10.7V5L12 2.2z" fill="#5E6AD2"/>
+          <path d="M8.7 12.3l2.1 2.1 4.5-4.5" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        QRadar CTI Sync
+      </div>
+      <div class="sidebar-section">{nav_html}</div>
+      <div class="sidebar-bottom">
+        <div class="sidebar-divider"></div>
+        {gelismis_html}
+        {audit_html}
+        {logout_html}
+      </div>
+    </aside>
+    <div class="main-content">
+      <div class="topbar">
+        <span class="topbar-title">{html.escape(TAB_TITLES.get(active_tab, ""))}</span>
+        <span class="status-msg">{html.escape(message)}</span>
+      </div>
+      <div class="page-content">
+        {sections}
+      </div>
+    </div>
+  </div>
+  <script>{INTERACTIVE_JS}</script>
+</body>
+</html>"""
+
+
+def _panel_todo_items(config: AppConfig, state: dict) -> list[dict]:
+    items: list[dict] = []
+    if enabled_source_count(config) == 0:
+        items.append({"badge": "badge-danger", "label": "Besleme", "title": "Henüz aktif besleme yok", "tab": "beslemeler"})
+    if enabled_rule_count(config) == 0:
+        items.append({"badge": "badge-danger", "label": "Kural", "title": "Henüz kural tanımlanmadı", "tab": "kurallar"})
+    draft = draft_rule_count(config)
+    if draft:
+        items.append(
+            {
+                "badge": "badge-warning",
+                "label": "Kural",
+                "title": f"{draft} kural taslak halinde — QRadar'da referans seti henüz oluşturulmadı",
+                "tab": "kurallar",
+            }
+        )
+    if not state.get("last_run_epoch") and enabled_rule_count(config):
+        items.append({"badge": "badge-info", "label": "Tarama", "title": "Hiç tarama yapılmadı", "tab": "yayinla"})
+    stale = state.get("stale_sources", {})
+    if stale:
+        items.append(
+            {
+                "badge": "badge-warning",
+                "label": "Besleme",
+                "title": f"{len(stale)} besleme uzun süredir güncellenmedi",
+                "tab": "beslemeler",
+            }
+        )
+    errors = state.get("source_errors", {})
+    if errors:
+        items.append(
+            {
+                "badge": "badge-danger",
+                "label": "Hata",
+                "title": f"{len(errors)} beslemede hata var",
+                "tab": "beslemeler",
+            }
+        )
+    if config.publish_mode == "qradar" and ready_target_count(config) < len(config.qradar_targets):
+        items.append(
+            {
+                "badge": "badge-warning",
+                "label": "Hedef",
+                "title": "Bazı QRadar hedefleri henüz yapılandırılmadı",
+                "tab": "gelismis",
+            }
+        )
+    return items
+
+
+def _render_todo_item(item: dict) -> str:
+    return f"""
+    <a class="mywork-item" href="/?tab={html.escape(item['tab'])}" data-nav>
+      <span class="badge {item['badge']}">{html.escape(item['label'])}</span>
+      <span class="mywork-title">{html.escape(item['title'])}</span>
+    </a>"""
+
+
+def render_panel_tab(config: AppConfig) -> str:
+    state = load_last_run_state(config)
+    last_run_epoch = state.get("last_run_epoch")
+
+    todo_items = _panel_todo_items(config, state)
+    todo_html = "".join(_render_todo_item(item) for item in todo_items)
+    if not todo_html:
+        todo_html = '<div class="mywork-empty">Her şey yolunda — yapılacak bir şey yok.</div>'
+
+    ready_targets = ready_target_count(config)
+    total_targets = len(config.qradar_targets)
+    target_dot = "var(--green)" if total_targets and ready_targets == total_targets else "var(--amber)"
+
+    kpi_html = f"""
+    <div class="kpi-modules">
+      <div class="kpi-module">
+        <div class="kpi-module-hdr">
+          <div class="kpi-module-name"><span class="kpi-module-dot" style="background:var(--accent)"></span>Beslemeler</div>
+        </div>
+        <div class="kpi-module-stats">
+          <div class="kpi-stat"><div class="kpi-stat-val">{enabled_source_count(config)}</div><div class="kpi-stat-lbl">aktif besleme</div></div>
+        </div>
+      </div>
+      <div class="kpi-module">
+        <div class="kpi-module-hdr">
+          <div class="kpi-module-name"><span class="kpi-module-dot" style="background:var(--green)"></span>Kurallar</div>
+        </div>
+        <div class="kpi-module-stats">
+          <div class="kpi-stat"><div class="kpi-stat-val">{locked_rule_count(config)}</div><div class="kpi-stat-lbl">QRadar'da hazır</div></div>
+          <div class="kpi-stat"><div class="kpi-stat-val" style="color:var(--amber)">{draft_rule_count(config)}</div><div class="kpi-stat-lbl">taslak</div></div>
+        </div>
+      </div>
+      <div class="kpi-module">
+        <div class="kpi-module-hdr">
+          <div class="kpi-module-name"><span class="kpi-module-dot" style="background:{target_dot}"></span>QRadar Hedefleri</div>
+        </div>
+        <div class="kpi-module-stats">
+          <div class="kpi-stat"><div class="kpi-stat-val">{ready_targets}/{total_targets}</div><div class="kpi-stat-lbl">bağlantı hazır</div></div>
+        </div>
+      </div>
+      <div class="kpi-module">
+        <div class="kpi-module-hdr">
+          <div class="kpi-module-name"><span class="kpi-module-dot" style="background:var(--blue)"></span>Son Tarama</div>
+        </div>
+        <div class="kpi-module-stats">
+          <div class="kpi-stat"><div class="kpi-stat-val" style="font-size:15px">{html.escape(relative_time_label(last_run_epoch))}</div><div class="kpi-stat-lbl">{html.escape(config.publish_mode)} modu</div></div>
+        </div>
+      </div>
+    </div>"""
+
+    return f"""
+    <div class="page-header"><h1 class="page-title">Genel bakış</h1></div>
+    {kpi_html}
+    <div class="mywork">
+      <div class="mywork-col">
+        <div class="mywork-hdr">Yapılacaklar <span class="mywork-count">{len(todo_items)}</span></div>
+        <div class="mywork-list">{todo_html}</div>
+      </div>
+      <div class="mywork-col">
+        <div class="mywork-hdr">Nasıl çalışır</div>
+        <div class="mywork-list">
+          <div class="mywork-item" style="cursor:default">
+            <span class="mywork-type" style="color:var(--accent)">1</span>
+            <span class="mywork-title">Beslemeler'den istihbarat kaynaklarını seç</span>
+          </div>
+          <div class="mywork-item" style="cursor:default">
+            <span class="mywork-type" style="color:var(--accent)">2</span>
+            <span class="mywork-title">Kurallar'da hangi IOC'ların hangi listeye gideceğini belirle</span>
+          </div>
+          <div class="mywork-item" style="cursor:default">
+            <span class="mywork-type" style="color:var(--accent)">3</span>
+            <span class="mywork-title">Gözden Geçir ve Yayınla'da tara, onayla, gönder</span>
+          </div>
+        </div>
+      </div>
+    </div>"""
+
+
+def render_beslemeler_tab(config: AppConfig, params: dict[str, str]) -> str:
+    selected_source = params.get("kaynak", "")
+    if selected_source and selected_source in BUILTIN_SOURCES:
+        return render_kaynak_detay(config, selected_source)
+
+    state = load_last_run_state(config)
+    counts = state.get("source_counts", {})
+    errors = state.get("source_errors", {})
+    stale = state.get("stale_sources", {})
+
+    ip_names = sorted(name for name, d in BUILTIN_SOURCES.items() if d.indicator_hint == "ip")
+    domain_names = sorted(name for name, d in BUILTIN_SOURCES.items() if d.indicator_hint != "ip")
+    ip_rows = "".join(render_builtin_source_row(config, name, counts, errors, stale) for name in ip_names)
+    domain_rows = "".join(render_builtin_source_row(config, name, counts, errors, stale) for name in domain_names)
+
+    custom_section = ""
+    if config.custom_sources:
+        custom_rows = "".join(render_custom_source_row(custom) for custom in config.custom_sources)
+        custom_section = f"""
+        <div class="settings-panel">
+          <div class="settings-panel-header"><span class="settings-panel-title">Özel beslemeler</span></div>
+          <ul class="settings-list">{custom_rows}</ul>
+        </div>"""
+
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Beslemeler</h1>
+        <p class="page-subtitle">Hangi istihbarat kaynaklarını kullanacağını seç. İsme tıklayarak içeriğine göz atabilirsin.</p>
+      </div>
+    </div>
+    <form method="post" class="settings-panel">
+      <input type="hidden" name="tab" value="beslemeler">
+      <input type="hidden" name="sources_present" value="1">
+      <div class="settings-panel-header">
+        <span class="settings-panel-title">Hazır beslemeler ({enabled_source_count(config)} aktif)</span>
+        <button type="submit" name="action" value="save_sources" class="btn btn-primary">Kaydet</button>
+      </div>
+      <details class="disclosure">
+        <summary>IP beslemeleri ({len(ip_names)})</summary>
+        <div class="disclosure-body"><div class="kaynak-grid">{ip_rows}</div></div>
+      </details>
+      <details class="disclosure">
+        <summary>Domain beslemeleri ({len(domain_names)})</summary>
+        <div class="disclosure-body"><div class="kaynak-grid">{domain_rows}</div></div>
+      </details>
+    </form>
+    {custom_section}
+    {render_yeni_besleme_formu()}
+    """
+
+
+def render_builtin_source_row(
+    config: AppConfig, name: str, counts: dict, errors: dict, stale: dict
+) -> str:
+    definition = BUILTIN_SOURCES[name]
+    source_config = next((item for item in config.sources if item.name == name), None)
+    enabled = source_config.enabled if source_config else True
+    count = counts.get(name, 0)
+    err = errors.get(name, "")
+    stale_msg = stale.get(name, "")
+
+    if err:
+        status = f'<span class="badge badge-danger" title="{html.escape(err)}">Hata</span>'
+    elif stale_msg:
+        status = f'<span class="badge badge-warning" title="{html.escape(stale_msg)}">Bayat</span>'
+    elif count:
+        status = f'<span class="badge badge-success">{count:,} değer</span>'
+    else:
+        status = '<span class="badge badge-neutral">Bekliyor</span>'
+    return f"""
+    <div class="kaynak-grid-item" title="{html.escape(definition.description)}">
+      <label class="check toggle">
+        <input type="checkbox" name="sources" value="{html.escape(name)}" {"checked" if enabled else ""}>
+        <span class="toggle-track"></span>
+      </label>
+      <a href="/?tab=beslemeler&amp;kaynak={html.escape(name)}" data-nav class="cell-link kaynak-grid-name">{html.escape(name)}</a>
+      {status}
+    </div>"""
+
+
+def render_kaynak_detay(config: AppConfig, name: str) -> str:
+    definition = BUILTIN_SOURCES[name]
+    source_config = next((item for item in config.sources if item.name == name), None) or SourceConfig(
+        name=name,
+        weight=definition.default_weight,
+        min_confidence=definition.default_weight,
+        interval_seconds=definition.default_interval_seconds,
+    )
+    error_html = ""
+    records = []
+    try:
+        records = SourceClient(timeout=10, verify_tls=config.qradar.verify_tls).fetch(source_config)
+    except Exception as exc:
+        error_html = f'<div class="form-error">İçerik alınamadı: {html.escape(str(exc))}</div>'
+    rows = "".join(
+        f"<tr><td>{html.escape(r.value)}</td><td>{html.escape(r.indicator_type)}</td></tr>"
+        for r in records[:200]
+    )
+    if not rows:
+        rows = '<tr><td colspan="2" class="text-muted">Bu beslemede hiç değer bulunamadı.</td></tr>'
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">{html.escape(name)}</h1>
+        <p class="page-subtitle">{html.escape(definition.description)}</p>
+        <p class="page-subtitle">İlk 200 değerin canlı önizlemesi — <a href="{html.escape(definition.url)}" target="_blank" rel="noopener" style="color:var(--accent)">kaynağı aç</a></p>
+      </div>
+      <a class="btn btn-secondary" href="/?tab=beslemeler" data-nav>Geri</a>
+    </div>
+    {error_html}
+    <div class="kpi-modules">
+      <div class="kpi-module">
+        <div class="kpi-module-hdr"><div class="kpi-module-name">Toplam</div></div>
+        <div class="kpi-module-stats"><div class="kpi-stat"><div class="kpi-stat-val">{len(records):,}</div><div class="kpi-stat-lbl">değer</div></div></div>
+      </div>
+      <div class="kpi-module">
+        <div class="kpi-module-hdr"><div class="kpi-module-name">Tip</div></div>
+        <div class="kpi-module-stats"><div class="kpi-stat"><div class="kpi-stat-val" style="font-size:15px">{html.escape(definition.indicator_hint.upper())}</div><div class="kpi-stat-lbl">birincil</div></div></div>
+      </div>
+    </div>
+    <div class="table-wrapper">
+      <table class="table">
+        <thead><tr><th>Değer</th><th>Tip</th></tr></thead>
+        <tbody>{rows}</tbody>
+      </table>
+    </div>"""
+
+
+def render_custom_source_row(custom: CustomSourceConfig) -> str:
+    return f"""
+    <li>
+      <form method="post" style="display:flex; align-items:center; gap:10px; flex:1; min-width:0; flex-wrap:wrap">
+        <input type="hidden" name="tab" value="beslemeler">
+        <input type="hidden" name="custom_source_name" value="{html.escape(custom.name)}">
+        <label class="check toggle" style="flex:1; min-width:120px">
+          <input type="checkbox" name="custom_enabled" {"checked" if custom.enabled else ""}>
+          <span class="toggle-track"></span>
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{html.escape(custom.name)}</span>
+        </label>
+        <span class="badge {'badge-info' if custom.indicator_hint == 'ip' else 'badge-accent'}">{html.escape(custom.indicator_hint)}</span>
+        <span class="badge badge-neutral">{html.escape(custom.format)}</span>
+        <button type="submit" name="action" value="update_custom_source" class="btn-ghost-sm">Kaydet</button>
+        <button type="submit" name="action" value="delete_custom_source" class="btn-icon danger"
+          data-confirm="&quot;{html.escape(custom.name)}&quot; beslemesini kaldıralım mı?" onclick="return confirmDelete(this)">✕</button>
+      </form>
+    </li>"""
+
+
+def render_yeni_besleme_formu() -> str:
+    return """
+    <div class="settings-panel">
+      <div class="settings-panel-header"><span class="settings-panel-title">Özel besleme ekle</span></div>
+      <div style="padding:16px">
+        <p class="page-subtitle" style="margin-bottom:14px">Herhangi bir URL'den IP/domain listesi çekebilirsin. Eklemeden önce test et.</p>
+        <form method="post" class="form-grid">
+          <input type="hidden" name="tab" value="beslemeler">
+          <div class="form-group">
+            <label class="form-label">Besleme adı</label>
+            <input class="form-input" name="new_custom_name" placeholder="örn. kendi_listem">
+          </div>
+          <div class="form-group">
+            <label class="form-label">URL</label>
+            <input class="form-input" name="new_custom_url" placeholder="https://...">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Format</label>
+            <select class="form-input" name="new_custom_format">
+              <option value="plain">Düz metin (satır başına bir değer)</option>
+              <option value="csv">CSV</option>
+              <option value="json">JSON</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Tip</label>
+            <select class="form-input" name="new_custom_hint">
+              <option value="ip">IP</option>
+              <option value="domain">Domain / URL</option>
+            </select>
+          </div>
+          <div class="form-group form-col-2">
+            <details class="disclosure">
+              <summary>Gelişmiş alanlar (JSON formatı için)</summary>
+              <div class="disclosure-body form-grid">
+                <div class="form-group">
+                  <label class="form-label">JSON liste yolu (opsiyonel)</label>
+                  <input class="form-input" name="new_custom_json_list_path" placeholder="örn. data.items">
+                </div>
+                <div class="form-group">
+                  <label class="form-label">JSON değer yolu (opsiyonel)</label>
+                  <input class="form-input" name="new_custom_json_value_path" placeholder="örn. indicator">
+                </div>
+              </div>
+            </details>
+          </div>
+          <div class="form-col-2" style="display:flex; gap:8px; margin-top:6px">
+            <button type="submit" name="action" value="test_custom_feed" class="btn btn-secondary">Test et</button>
+            <button type="submit" name="action" value="add_custom_source" class="btn btn-primary">Ekle</button>
+          </div>
+        </form>
+      </div>
+    </div>"""
+
+
+def filter_snapshot_items(
+    snapshot: dict, indicator_type: str, required_sources: list[str], min_count: int, search: str
+) -> list[dict]:
+    types = [indicator_type] if indicator_type in ("ip", "domain") else ["ip", "domain"]
+    required = {s for s in required_sources if s}
+    needle = search.strip().lower()
+    threshold = max(1, min_count)
+    first_seen = snapshot.get("first_seen", {})
+    result = []
+    for indicator in types:
+        for item in snapshot.get(indicator, []):
+            sources = set(item.get("sources", []))
+            if len(sources) < threshold:
+                continue
+            if required and not required.issubset(sources):
+                continue
+            if needle and needle not in item["value"].lower():
+                continue
+            result.append({
+                "value": item["value"],
+                "type": indicator,
+                "sources": sorted(sources),
+                "first_seen": first_seen.get(item["value"]),
+            })
+    result.sort(key=lambda i: (-len(i["sources"]), i["value"]))
+    return result
+
+
+def render_cti_deger_satiri(item: dict, is_globally_excluded: bool) -> str:
+    if is_globally_excluded:
+        action_cell = f"""
+        <span class="badge badge-warning">Dışlandı</span>
+        <form method="post" style="display:inline; margin-left:6px">
+          <input type="hidden" name="tab" value="cti-verisi">
+          <input type="hidden" name="global_value" value="{html.escape(item['value'])}">
+          <button type="submit" name="action" value="remove_global_excluded_value" class="btn-ghost-sm">Kaldır</button>
+        </form>"""
+    else:
+        action_cell = f"""
+        <form method="post" style="margin:0">
+          <input type="hidden" name="tab" value="cti-verisi">
+          <input type="hidden" name="global_value" value="{html.escape(item['value'])}">
+          <button type="submit" name="action" value="add_global_excluded_value" class="btn-ghost-sm"
+            data-confirm="{html.escape(item['value'])} kalıcı olarak dışlansın mı? Hangi besleme bildirirse bildirsin bir daha yayınlanmaz."
+            onclick="return confirmDelete(this)">Hariç tut</button>
+        </form>"""
     return f"""
     <tr>
-      <td>{html.escape(row.value)}</td>
-      <td>{html.escape(row.source)}</td>
-      <td>{html.escape(row.first_seen)}</td>
-      <td>{html.escape(row.last_seen)}</td>
+      <td>{html.escape(item['value'])}</td>
+      <td>{"IP" if item['type'] == 'ip' else "Domain"}</td>
+      <td class="numeric">{len(item['sources'])}</td>
+      <td class="text-muted">{html.escape(', '.join(item['sources']))}</td>
+      <td class="text-muted">{relative_time_label(item.get('first_seen'))}</td>
+      <td>{action_cell}</td>
+    </tr>"""
+
+
+def render_cti_verisi_tab(config: AppConfig, params: dict[str, str]) -> str:
+    snapshot = load_scan_snapshot(config)
+    if snapshot is None:
+        return f"""
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">CTI Verisi</h1>
+            <p class="page-subtitle">Tüm aktif beslemelerden toplanan istihbaratı burada gözden geçir ve filtrele.</p>
+          </div>
+        </div>
+        <div class="empty-state">
+          Henüz tarama yapılmadı.
+          <form method="post" style="margin-top:12px">
+            <input type="hidden" name="tab" value="cti-verisi">
+            <button type="submit" name="action" value="tara" class="btn btn-primary">Tara</button>
+          </form>
+        </div>"""
+
+    list_type = params.get("list_type", "")
+    list_sources = [s for s in params.get("list_sources", "").split(",") if s]
+    list_min_count = _safe_int(params.get("list_min_count", "1"), 1)
+    list_search = params.get("list_search", "")
+
+    matches = filter_snapshot_items(snapshot, list_type, list_sources, list_min_count, list_search)
+    scanned_at = relative_time_label(snapshot.get("scanned_at"))
+    global_excluded = set(config.global_excluded_values)
+
+    picker = render_kaynak_secici(
+        config,
+        list_sources,
+        list_min_count,
+        checkbox_name="list_sources",
+        count_field_name="list_min_count",
+        element_id_prefix="cti-list",
+        use_hidden_join=True,
+    )
+
+    rows = "".join(render_cti_deger_satiri(item, item["value"] in global_excluded) for item in matches[:300])
+    if not rows:
+        rows = '<tr><td colspan="6" class="text-muted">Filtreyle eşleşen değer yok.</td></tr>'
+    note = ""
+    if len(matches) > 300:
+        note = f'<div class="settings-panel-note">İlk 300 değer gösteriliyor, toplam {len(matches)}.</div>'
+    if not list_type:
+        note += '<div class="settings-panel-note">Kural olarak kaydetmek için Tip alanından IP ya da Domain seç — bir kural her zaman tek bir tip için geçerlidir.</div>'
+
+    target_options = "".join(
+        f'<option value="{html.escape(t.name)}">{html.escape(t.name)}</option>' for t in config.qradar_targets
+    )
+
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">CTI Verisi</h1>
+        <p class="page-subtitle">Tüm aktif beslemelerden toplanan istihbaratı gözden geçir, filtrele, beğendiğin filtreyi kural olarak kaydet. Son tarama: {scanned_at}.</p>
+      </div>
+      <form method="post">
+        <input type="hidden" name="tab" value="cti-verisi">
+        <button type="submit" name="action" value="tara" class="btn btn-secondary">Yeniden tara</button>
+      </form>
+    </div>
+
+    <form method="get" class="settings-panel">
+      <input type="hidden" name="tab" value="cti-verisi">
+      <div style="padding:16px; display:flex; flex-direction:column; gap:14px">
+        <div class="form-grid">
+          <div class="form-group">
+            <label class="form-label">Tip</label>
+            <select class="form-input" name="list_type">
+              <option value="">Hepsi</option>
+              <option value="ip" {"selected" if list_type == "ip" else ""}>IP</option>
+              <option value="domain" {"selected" if list_type == "domain" else ""}>Domain</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Değerlerde ara</label>
+            <input class="form-input" type="text" name="list_search" value="{html.escape(list_search)}" placeholder="ör. 1.2.3.4">
+          </div>
+        </div>
+        {picker}
+        <div>
+          <button type="submit" class="btn btn-secondary">Filtrele</button>
+        </div>
+      </div>
+    </form>
+
+    <div class="settings-panel">
+      <div class="settings-panel-header">
+        <span class="settings-panel-title">Eşleşen değerler ({len(matches):,})</span>
+        <button type="button" class="btn btn-primary" onclick="openModal('cti-verisi-kural-modal')" {"disabled" if not matches or not list_type else ""}
+          title="{'Kural her zaman tek bir tip için olur — önce Tip alanından IP ya da Domain seç.' if not list_type else ''}">Kural olarak kaydet</button>
+      </div>
+      <div class="table-wrapper">
+        <table class="table">
+          <thead><tr><th>Değer</th><th>Tip</th><th class="numeric">Kaynak sayısı</th><th>Kaynaklar</th><th>İlk görülme</th><th></th></tr></thead>
+          <tbody>{rows}</tbody>
+        </table>
+      </div>
+    </div>
+    {note}
+
+    <div class="modal-overlay" id="cti-verisi-kural-modal" style="display:none">
+      <div class="modal modal-sm">
+        <div class="modal-header">
+          <span class="modal-title">Bu filtreyi kural olarak kaydet</span>
+          <button type="button" class="modal-close" onclick="closeModal('cti-verisi-kural-modal')">&times;</button>
+        </div>
+        <form method="post">
+          <input type="hidden" name="tab" value="kurallar">
+          <input type="hidden" name="filter_type" value="{html.escape(list_type or 'ip')}">
+          <input type="hidden" name="filter_sources" value="{html.escape(','.join(list_sources))}">
+          <input type="hidden" name="filter_min_count" value="{list_min_count}">
+          <div class="modal-body">
+            <p>Şu an ekrandaki filtre ({len(matches):,} değer) yeni bir yayın kuralı olarak kaydedilecek.</p>
+            <div class="form-group">
+              <label class="form-label">Kural adı</label>
+              <input class="form-input" name="new_rule_name" placeholder="örn. Üç beslemede görülen IP'ler" required>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Referans seti adı</label>
+              <input class="form-input" name="new_reference_set" placeholder="örn. CTI_IP_UC_BESLEME" required>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Hangi QRadar'a gönderilsin</label>
+              <select class="form-input" name="new_target_name">{target_options}</select>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Listede kalma süresi</label>
+              <input class="form-input" name="new_time_to_live" value="7 days">
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" onclick="closeModal('cti-verisi-kural-modal')">Vazgeç</button>
+            <button type="submit" name="action" value="add_rule_from_filter" class="btn btn-primary">Kural oluştur</button>
+          </div>
+        </form>
+      </div>
+    </div>"""
+
+
+def render_kurallar_tab(config: AppConfig, params: dict[str, str]) -> str:
+    accordion_html = "".join(
+        render_kural_akordiyon_ogesi(config, index) for index in range(len(config.publish_rules))
+    )
+    if not accordion_html:
+        accordion_html = '<div class="empty-state">Henüz kural yok. Aşağıdan hızlıca bir tane oluştur, ya da CTI Verisi ekranında bir filtre bulup "Kural olarak kaydet" de.</div>'
+
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Kurallar</h1>
+        <p class="page-subtitle">Hangi IOC'ların hangi QRadar listesine gideceğini belirle. Her kural bir referans setini yönetir.</p>
+        <p class="page-subtitle">Bir kural, CTI Verisi'nde seçtiğin bir filtreyi (hangi beslemeler, kaç tanesi) kalıcı hale getirir ve sonucun QRadar'da hangi referans setine yazılacağını belirler.</p>
+      </div>
+    </div>
+    <div class="rule-accordion">{accordion_html}</div>
+    {render_yeni_kural_formu(config)}
+    """
+
+
+def render_kural_akordiyon_ogesi(config: AppConfig, index: int) -> str:
+    rule = config.publish_rules[index]
+    lifecycle = "success" if rule.reference_set_created else "warning"
+    lifecycle_label = "Hazır" if rule.reference_set_created else "Taslak"
+    return f"""
+    <details class="rule-accordion-item">
+      <summary>
+        <span class="rule-accordion-title">{html.escape(rule.reference_set)}</span>
+        <span class="rule-accordion-meta">{html.escape(rule.name)} · {"açık" if rule.enabled else "kapalı"} · {rule.min_source_matches}+ kaynak</span>
+        <span class="badge badge-{lifecycle}">{lifecycle_label}</span>
+      </summary>
+      <div class="rule-accordion-body">{render_kural_editoru(config, index)}</div>
+    </details>"""
+
+
+
+
+def render_haric_tutulanlar(
+    rule: PublishRule,
+    current_tab: str,
+    extra_fields: dict[str, str] | None = None,
+    data_target: str | None = None,
+) -> str:
+    if not rule.excluded_values:
+        return ""
+    hidden_extra = "".join(
+        f'<input type="hidden" name="{html.escape(name)}" value="{html.escape(value)}">'
+        for name, value in (extra_fields or {}).items()
+    )
+    target_attr = f' data-target="{html.escape(data_target)}"' if data_target else ""
+    rows = "".join(
+        f"""
+        <div class="excluded-row">
+          <span>{html.escape(value)}</span>
+          <form method="post"{target_attr} style="margin:0">
+            <input type="hidden" name="tab" value="{html.escape(current_tab)}">
+            <input type="hidden" name="action" value="restore_excluded_value">
+            <input type="hidden" name="reference_set" value="{html.escape(rule.reference_set)}">
+            <input type="hidden" name="reference_value" value="{html.escape(value)}">
+            {hidden_extra}
+            <button type="submit" class="btn-ghost-sm">Geri al</button>
+          </form>
+        </div>"""
+        for value in sorted(rule.excluded_values)
+    )
+    return f"""
+    <details class="excluded-panel disclosure">
+      <summary>Hariç tutulan değerler ({len(rule.excluded_values)})</summary>
+      <div class="disclosure-body">
+        <p class="form-hint">Bunlar Referans Setleri ekranından elle silindi — besleme hâlâ bildiriyor olsa bile artık otomatik eklenmiyor.</p>
+        {rows}
+      </div>
+    </details>"""
+
+
+def render_kaynak_secici(
+    config: AppConfig,
+    selected_sources: list[str],
+    min_count: int,
+    *,
+    checkbox_name: str,
+    count_field_name: str,
+    element_id_prefix: str,
+    use_hidden_join: bool = False,
+) -> str:
+    """Shared 'which sources, how many of them' picker.
+
+    Used by both the Kurallar rule editor (POST form — checkboxes carry
+    `checkbox_name` directly, repeated, read via `form.get(name, [])`) and
+    the CTI Verisi filter (GET form — checkboxes carry no name; a hidden
+    input named `checkbox_name` is kept in sync by JS as a comma-joined
+    value, since `do_GET` flattens repeated query params to a single value
+    and can't receive a real multi-valued field).
+    """
+    selected = set(selected_sources)
+    count_input_id = f"{element_id_prefix}-count"
+    join_input_id = f"{element_id_prefix}-join"
+
+    def render_checkbox(name: str) -> str:
+        name_attr = f' name="{html.escape(checkbox_name)}"' if not use_hidden_join else ""
+        checked = "checked" if name in selected else ""
+        return f'<label class="check"><input type="checkbox" value="{html.escape(name)}" {checked}{name_attr}><span>{html.escape(name)}</span></label>'
+
+    def render_group(title: str, names: list[str]) -> str:
+        if not names:
+            return ""
+        boxes = "".join(render_checkbox(name) for name in names)
+        return (
+            f'<div class="kaynak-secici-group">'
+            f'<div class="kaynak-secici-group-title">{html.escape(title)} ({len(names)})</div>'
+            f'<div class="kaynak-secici-group-list">{boxes}</div>'
+            f"</div>"
+        )
+
+    ip_names = sorted(name for name, d in BUILTIN_SOURCES.items() if d.indicator_hint == "ip")
+    ip_names += sorted(c.name for c in config.custom_sources if c.enabled and c.indicator_hint == "ip")
+    domain_names = sorted(name for name, d in BUILTIN_SOURCES.items() if d.indicator_hint != "ip")
+    domain_names += sorted(c.name for c in config.custom_sources if c.enabled and c.indicator_hint != "ip")
+
+    groups_html = render_group("IP beslemeleri", ip_names) + render_group("Domain beslemeleri", domain_names)
+    if not groups_html:
+        groups_html = '<span class="text-muted" style="font-size:12px">Henüz aktif besleme yok.</span>'
+
+    hidden_join = (
+        f'<input type="hidden" id="{join_input_id}" name="{html.escape(checkbox_name)}" value="{html.escape(",".join(sorted(selected)))}">'
+        if use_hidden_join
+        else ""
+    )
+
+    return f"""
+    <div class="form-group form-col-2">
+      <label class="form-label">Hangi beslemeler dikkate alınsın (boş bırak = tüm aktif beslemeler)</label>
+      <div class="kaynak-secici" data-count-target="{count_input_id}" data-join-target="{join_input_id if use_hidden_join else ''}">
+        {groups_html}
+      </div>
+      {hidden_join}
+    </div>
+    <div class="form-group">
+      <label class="form-label">En az kaç tanesinde görülmüş olsun</label>
+      <input class="form-input" type="number" id="{count_input_id}" name="{html.escape(count_field_name)}" value="{min_count}" min="1">
+      <p class="form-hint">Bir besleme işaretlendiğinde bu sayı otomatik güncellenir (hepsinde birden görülmesi için); istersen elle değiştirebilirsin.</p>
+    </div>"""
+
+
+def render_kural_editoru(config: AppConfig, selected_index: int) -> str:
+    rule = config.publish_rules[selected_index]
+    locked = rule.reference_set_created
+
+    target_options = "".join(
+        f'<option value="{html.escape(t.name)}" {"selected" if t.name == rule.target_name else ""}>{html.escape(t.name)}</option>'
+        for t in config.qradar_targets
+    )
+    kaynak_secici = render_kaynak_secici(
+        config,
+        rule.source_names,
+        rule.min_source_matches,
+        checkbox_name="rule_sources",
+        count_field_name="rule_min_source_matches",
+        element_id_prefix=f"rule-{selected_index}",
+        use_hidden_join=False,
+    )
+
+    if locked:
+        identity_fields = f"""
+        <div class="form-group"><label class="form-label">Kural adı</label><input class="form-input" name="rule_name" value="{html.escape(rule.name)}"></div>
+        <div class="form-group"><label class="form-label">Referans seti adı</label><div class="form-input" style="background:var(--bg-tertiary)">{html.escape(rule.reference_set)}</div>
+          <input type="hidden" name="rule_reference_set" value="{html.escape(rule.reference_set)}"></div>
+        <div class="form-group"><label class="form-label">Tip</label><div class="form-input" style="background:var(--bg-tertiary)">{html.escape(rule.indicator_type.upper())}</div>
+          <input type="hidden" name="rule_indicator_type" value="{html.escape(rule.indicator_type)}"></div>
+        <input type="hidden" name="rule_time_to_live" value="{html.escape(rule.time_to_live)}">
+        <input type="hidden" name="rule_timeout_type" value="{html.escape(rule.timeout_type)}">
+        """
+        ttl_fields = f"""
+        <div class="form-group"><label class="form-label">Listede kalma süresi</label><div class="form-input" style="background:var(--bg-tertiary)">{html.escape(rule.time_to_live)}</div></div>
+        <div class="form-group"><label class="form-label">Süre nereden sayılsın</label><div class="form-input" style="background:var(--bg-tertiary)">{"Son görülmeden itibaren" if rule.timeout_type == "LAST_SEEN" else "İlk görülmeden itibaren"}</div></div>
+        """
+    else:
+        identity_fields = f"""
+        <div class="form-group"><label class="form-label">Kural adı</label><input class="form-input" name="rule_name" value="{html.escape(rule.name)}"></div>
+        <div class="form-group"><label class="form-label">Referans seti adı</label><input class="form-input" name="rule_reference_set" value="{html.escape(rule.reference_set)}"></div>
+        <div class="form-group">
+          <label class="form-label">Tip</label>
+          <select class="form-input" name="rule_indicator_type">
+            <option value="ip" {"selected" if rule.indicator_type == "ip" else ""}>IP listesi</option>
+            <option value="domain" {"selected" if rule.indicator_type == "domain" else ""}>Domain listesi</option>
+          </select>
+        </div>"""
+        ttl_fields = f"""
+        <div class="form-group"><label class="form-label">Listede kalma süresi</label><input class="form-input" name="rule_time_to_live" value="{html.escape(rule.time_to_live)}" placeholder="örn. 7 days"></div>
+        <div class="form-group">
+          <label class="form-label">Süre nereden sayılsın</label>
+          <select class="form-input" name="rule_timeout_type">
+            <option value="LAST_SEEN" {"selected" if rule.timeout_type == "LAST_SEEN" else ""}>Son görülmeden itibaren</option>
+            <option value="FIRST_SEEN" {"selected" if rule.timeout_type == "FIRST_SEEN" else ""}>İlk görülmeden itibaren</option>
+          </select>
+        </div>"""
+
+    lifecycle_note = (
+        '<p class="form-hint">Bu kural QRadar\'da oluşturuldu — isim, tip ve süre artık değiştirilemez.</p>'
+        if locked
+        else '<p class="form-hint">Henüz QRadar\'a gönderilmedi, bu yüzden her alanı hâlâ değiştirebilirsin.</p>'
+    )
+
+    return f"""
+    <form method="post" class="settings-panel">
+      <input type="hidden" name="tab" value="kurallar">
+      <input type="hidden" name="rule_index" value="{selected_index}">
+      <div class="settings-panel-header">
+        <span class="settings-panel-title">{html.escape(rule.reference_set)}</span>
+        <label class="check toggle">
+          <input type="hidden" name="rule_enabled_present" value="1">
+          <input type="checkbox" name="rule_enabled" {"checked" if rule.enabled else ""}>
+          <span class="toggle-track"></span>
+          <span>Aktif</span>
+        </label>
+      </div>
+      <div style="padding:16px">
+        {lifecycle_note}
+        <p class="form-hint">Kapalıyken bu kural hiçbir zaman yayınlanmaz — "QRadar'a gönder"e bassan bile atlanır. Sonuçlarını riske girmeden görmek için CTI Verisi'nde aynı filtreyi dene, ya da kuralı burada kapalı bırak.</p>
+        <div class="form-grid">
+          {identity_fields}
+          <div class="form-group">
+            <label class="form-label">Hangi QRadar'a gönderilsin</label>
+            <select class="form-input" name="rule_target_name">{target_options}</select>
+          </div>
+          {ttl_fields}
+          <p class="form-hint form-col-2">QRadar bu süre dolduğunda değeri otomatik siler — bir besleme değeri tekrar bildirmezse (yani "{"son görülme" if rule.timeout_type == "LAST_SEEN" else "ilk görülme"}" tarihi yenilenmezse), o değer kendiliğinden listeden düşer, elle silmen gerekmez.</p>
+          {kaynak_secici}
+        </div>
+        <div style="margin-top:16px; display:flex; gap:8px">
+          <button type="submit" name="action" value="save_rule" class="btn btn-primary">Kaydet</button>
+          <button type="submit" name="action" value="delete_rule" class="btn btn-danger"
+            data-confirm="&quot;{html.escape(rule.name)}&quot; kuralını silelim mi? QRadar'daki referans seti silinmez, sadece bu uygulama onu yönetmeyi bırakır."
+            onclick="return confirmDelete(this)">Kuralı sil</button>
+        </div>
+      </div>
+    </form>
+    {render_haric_tutulanlar(rule, "kurallar")}"""
+
+
+def render_yeni_kural_formu(config: AppConfig) -> str:
+    target_options = "".join(
+        f'<option value="{html.escape(t.name)}">{html.escape(t.name)}</option>' for t in config.qradar_targets
+    )
+    return f"""
+    <div class="settings-panel" style="margin-top:12px">
+      <div class="settings-panel-header"><span class="settings-panel-title">Yeni kural</span></div>
+      <p class="settings-panel-note">Hangi beslemelerde görülmesi gerektiğini seçerek kural oluşturmak için <a href="/?tab=cti-verisi" data-nav style="color:var(--accent)">CTI Verisi</a> ekranını dene — burası sadece hızlı, boş bir kural taslağı açar.</p>
+      <form method="post" style="padding:14px; display:grid; gap:10px">
+        <input type="hidden" name="tab" value="kurallar">
+        <div class="form-group">
+          <label class="form-label">Referans seti adı</label>
+          <input class="form-input" name="new_reference_set" placeholder="örn. CTI_IP_YUKSEK">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Tip</label>
+          <select class="form-input" name="new_indicator_type">
+            <option value="ip">IP listesi</option>
+            <option value="domain">Domain listesi</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">QRadar hedefi</label>
+          <select class="form-input" name="new_target_name">{target_options}</select>
+        </div>
+        <button type="submit" name="action" value="add_rule" class="btn btn-primary">Kural oluştur</button>
+      </form>
+    </div>"""
+
+
+def render_yayinla_tab(config: AppConfig, params: dict[str, str], preview: PreviewResult | None) -> str:
+    is_fresh = preview is not None
+    cached_at: int | None = None
+    if not is_fresh:
+        cached = load_scan_snapshot_as_preview(config)
+        if cached is not None:
+            preview, cached_at = cached
+
+    scanned = preview is not None
+    scope_html = render_yayin_kapsami_paneli(config, preview)
+
+    if not scanned:
+        toplanan_html = '<div class="empty-state">Henüz tarama yapılmadı. Sonuçları görmek için "Tara" butonuna bas.</div>'
+        onay_html = ""
+        durum_badge = ""
+        tara_label = "Tara"
+        tara_hint = "Tüm aktif beslemeleri şimdi kontrol et"
+    else:
+        toplanan_html = render_toplanan_istihbarat(preview)
+        onay_html = render_yayin_onay_bolumu(config, preview)
+        if is_fresh:
+            durum_badge = '<span class="badge badge-success">Tarama tamamlandı</span>'
+            tara_label = "Yeniden tara"
+            tara_hint = "Tüm aktif beslemeleri şimdi kontrol et"
+        else:
+            durum_badge = f'<span class="badge badge-neutral">Önbellek — son tarama: {relative_time_label(cached_at)}</span>'
+            tara_label = "Şimdi tara"
+            tara_hint = "Önbellek yerine güncel veriyi şimdi çek (biraz sürebilir)"
+
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Gözden Geçir ve Yayınla</h1>
+        <p class="page-subtitle">Önce beslemeleri tara, sonra neyin gideceğini gözden geçir, en son onaylayıp gönder. Zamanlayıcı açıksa bu ekran otomatik toplanan en son veriyi gösterir, taze bir çekim için sadece taramaya bas.</p>
+        <p class="page-subtitle">Veriyi QRadar'a veya dosyaya gerçekten yazan tek yer burası. CTI Verisi sadece inceleme/filtreleme içindir, bir şey yayınlamaz — kuralların topladığı sonucu onaylayıp göndermek için buraya gelmen gerekir.</p>
+      </div>
+    </div>
+
+    <div class="step-row{' done' if scanned else ''}">
+      <span class="step-badge">1</span>
+      <form method="post" style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+        <input type="hidden" name="tab" value="yayinla">
+        <button type="submit" name="action" value="tara" class="btn btn-primary">{tara_label}</button>
+        <span style="font-size:12px; color:var(--text-2)">{tara_hint}</span>
+        {durum_badge}
+      </form>
+    </div>
+
+    {scope_html}
+
+    <div class="step-row{' done' if scanned else ''}">
+      <span class="step-badge">2</span>
+      <span style="font-size:12px; color:var(--text-2)">Toplanan istihbaratı gözden geçir</span>
+    </div>
+    <div class="settings-panel"><div style="padding:16px">{toplanan_html}</div></div>
+
+    {onay_html}
+    """
+
+
+def render_yayin_kapsami_paneli(config: AppConfig, preview: PreviewResult | None) -> str:
+    rows = "".join(render_yayin_kapsami_satiri(rule, preview) for rule in config.publish_rules)
+    if not rows:
+        rows = '<tr><td colspan="5" class="text-muted">Henüz kural yok. Önce Kurallar sekmesinden bir kural oluştur.</td></tr>'
+    return f"""
+    <div class="settings-panel">
+      <div class="settings-panel-header"><span class="settings-panel-title">Yayın kapsamı</span></div>
+      <div class="table-wrapper">
+        <table class="table">
+          <thead>
+            <tr><th>Kural</th><th>Referans seti</th><th>Hedef</th><th>Eşik</th><th class="numeric">Yayınlanacak</th></tr>
+          </thead>
+          <tbody>{rows}</tbody>
+        </table>
+      </div>
+    </div>"""
+
+
+def render_yayin_kapsami_satiri(rule: PublishRule, preview: PreviewResult | None) -> str:
+    if not rule.enabled:
+        count_cell = '<span class="badge badge-neutral" title="Bu kural kapalı — QRadar\'a gönder\'e bassan bile atlanır">Pasif — yayınlanmaz</span>'
+    elif preview is None:
+        count_cell = '<span class="text-muted">tara →</span>'
+    else:
+        count = len(preview.rule_matches.get(rule.name, []))
+        if count > LARGE_PUBLISH_BATCH_THRESHOLD:
+            count_cell = f'<span class="badge badge-warning" title="Beklenenden büyük hacim, göndermeden önce gözden geçir">{count:,}</span>'
+        else:
+            count_cell = f"{count:,}"
+    return f"""
+    <tr>
+      <td>{html.escape(rule.name)}</td>
+      <td>{html.escape(rule.reference_set)}</td>
+      <td>{html.escape(rule.target_name)}</td>
+      <td class="text-muted">{rule.min_source_matches}+ kaynak</td>
+      <td class="numeric">{count_cell}</td>
+    </tr>"""
+
+
+def render_toplanan_istihbarat(preview: PreviewResult) -> str:
+    ip_total = len(preview.unique.get("ip", []))
+    domain_total = len(preview.unique.get("domain", []))
+    ip_publishable = len(publishable_values(preview, "ip"))
+    domain_publishable = len(publishable_values(preview, "domain"))
+
+    errors_html = ""
+    if preview.source_errors:
+        error_rows = "".join(
+            f"<tr><td>{html.escape(name)}</td><td class=\"text-muted\">{html.escape(err)}</td></tr>"
+            for name, err in sorted(preview.source_errors.items())
+        )
+        errors_html = f"""
+        <details class="disclosure">
+          <summary>Besleme hataları ({len(preview.source_errors)})</summary>
+          <div class="disclosure-body">
+            <table class="table"><thead><tr><th>Besleme</th><th>Hata</th></tr></thead><tbody>{error_rows}</tbody></table>
+          </div>
+        </details>"""
+
+    return f"""
+    <div class="kpi-modules" style="margin-bottom:16px">
+      <div class="kpi-module">
+        <div class="kpi-module-hdr"><span class="kpi-module-name">Benzersiz IP</span></div>
+        <div class="kpi-module-stats">
+          <div class="kpi-stat"><div class="kpi-stat-val">{ip_total}</div><div class="kpi-stat-lbl">toplam</div></div>
+          <div class="kpi-stat"><div class="kpi-stat-val" style="color:var(--green)">{ip_publishable}</div><div class="kpi-stat-lbl">yayınlanabilir</div></div>
+        </div>
+      </div>
+      <div class="kpi-module">
+        <div class="kpi-module-hdr"><span class="kpi-module-name">Benzersiz Domain</span></div>
+        <div class="kpi-module-stats">
+          <div class="kpi-stat"><div class="kpi-stat-val">{domain_total}</div><div class="kpi-stat-lbl">toplam</div></div>
+          <div class="kpi-stat"><div class="kpi-stat-val" style="color:var(--green)">{domain_publishable}</div><div class="kpi-stat-lbl">yayınlanabilir</div></div>
+        </div>
+      </div>
+    </div>
+    <div class="settings-panel-note">Değerlere tek tek bakmak için CTI Verisi sekmesini kullan — burada filtreleyip arayabilirsin.</div>
+    {errors_html}
+    """
+
+
+def render_yayin_onay_bolumu(config: AppConfig, preview: PreviewResult) -> str:
+    large_rules = [
+        (rule, len(preview.rule_matches.get(rule.name, [])))
+        for rule in config.publish_rules
+        if rule.enabled and len(preview.rule_matches.get(rule.name, [])) > LARGE_PUBLISH_BATCH_THRESHOLD
+    ]
+    warning_html = ""
+    if large_rules:
+        total = sum(count for _, count in large_rules)
+        detail = ", ".join(f"{html.escape(rule.reference_set)} ({count:,})" for rule, count in large_rules)
+        warning_html = (
+            '<div class="form-error">'
+            f"Büyük hacim: {total:,} değer, {len(large_rules)} kuralda beklenenden fazla — {detail}. "
+            "Göndermeden önce bunun beklenen bir durum olduğundan emin ol."
+            "</div>"
+        )
+
+    return f"""
+    <div class="step-row done">
+      <span class="step-badge">3</span>
+      <span style="font-size:12px; color:var(--text-2)">Onayla ve gönder</span>
+    </div>
+    <div class="settings-panel">
+      <div style="padding:16px; display:flex; flex-direction:column; gap:12px">
+        {warning_html}
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <form method="post" style="margin:0">
+            <input type="hidden" name="tab" value="yayinla">
+            <button type="submit" name="action" value="publish_file" class="btn btn-secondary">Dosyaya yaz</button>
+          </form>
+          <button type="button" class="btn btn-primary" onclick="openModal('qradar-onay-modal')">QRadar'a gönder</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-overlay" id="qradar-onay-modal" style="display:none">
+      <div class="modal modal-sm">
+        <div class="modal-header">
+          <span class="modal-title">QRadar'a göndermeyi onayla</span>
+          <button type="button" class="modal-close" onclick="closeModal('qradar-onay-modal')">&times;</button>
+        </div>
+        <form method="post">
+          <input type="hidden" name="tab" value="yayinla">
+          <div class="modal-body">
+            <p>Yukarıdaki yayın kapsamındaki tüm değerler, ilgili kuralların hedef QRadar'larına şimdi yazılacak.</p>
+            {warning_html}
+            <label class="check">
+              <input type="checkbox" name="qradar_publish_confirm" value="1">
+              <span>Kapsamı gözden geçirdim, göndermeyi onaylıyorum</span>
+            </label>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" onclick="closeModal('qradar-onay-modal')">Vazgeç</button>
+            <button type="submit" name="action" value="publish_qradar" class="btn btn-danger">Onayla ve gönder</button>
+          </div>
+        </form>
+      </div>
+    </div>"""
+
+
+def render_referans_setleri_tab(config: AppConfig, params: dict[str, str]) -> str:
+    selected_set = params.get("set", "")
+    if selected_set:
+        rule = selected_reference_rule(config, selected_set)
+        if rule is not None:
+            if params.get("fragment") == "1":
+                return render_referans_seti_detay_govde(config, rule, params, is_fragment=True)
+            return render_referans_seti_detay(config, rule, params)
+    return render_referans_setleri_liste(config, params)
+
+
+def render_referans_setleri_liste(config: AppConfig, params: dict[str, str]) -> str:
+    list_target = params.get("list_target", "")
+    list_type = params.get("list_type", "")
+    list_state = params.get("list_state", "")
+    list_search = params.get("list_search", "")
+
+    rules = managed_reference_rules(config)
+    filtered = filter_managed_rules(rules, list_target, list_type, list_state, list_search)
+    state = load_last_run_state(config)
+    rule_counts = state.get("publish_rule_counts", {})
+
+    target_strip = render_hedef_ozet_seridi(config, rules, rule_counts)
+    target_options = "".join(
+        f'<option value="{html.escape(t.name)}" {"selected" if t.name == list_target else ""}>{html.escape(t.name)}</option>'
+        for t in config.qradar_targets
+    )
+
+    rows = "".join(render_referans_seti_satiri(rule, rule_counts) for rule in filtered)
+    if not rows:
+        rows = '<tr><td colspan="5" class="text-muted">Filtreyle eşleşen referans seti yok.</td></tr>'
+
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Referans Setleri</h1>
+        <p class="page-subtitle">Tüm QRadar hedeflerindeki CTI referans setlerini tek yerden gözden geçir.</p>
+      </div>
+    </div>
+
+    {target_strip}
+
+    <form method="get" class="filter-row">
+      <input type="hidden" name="tab" value="referans-setleri">
+      <div class="form-group">
+        <label class="form-label">Hedef</label>
+        <select class="form-input" name="list_target">
+          <option value="">Tümü</option>
+          {target_options}
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">Tip</label>
+        <select class="form-input" name="list_type">
+          <option value="">Tümü</option>
+          <option value="ip" {"selected" if list_type == "ip" else ""}>IP</option>
+          <option value="domain" {"selected" if list_type == "domain" else ""}>Domain</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">Durum</label>
+        <select class="form-input" name="list_state">
+          <option value="">Tümü</option>
+          <option value="locked" {"selected" if list_state == "locked" else ""}>Hazır</option>
+          <option value="draft" {"selected" if list_state == "draft" else ""}>Taslak</option>
+        </select>
+      </div>
+      <div class="form-group" style="flex:1; min-width:160px">
+        <label class="form-label">Ara</label>
+        <input class="form-input" type="text" name="list_search" value="{html.escape(list_search)}" placeholder="Referans seti veya kural adı">
+      </div>
+      <button type="submit" class="btn btn-secondary">Filtrele</button>
+    </form>
+
+    <div class="table-wrapper">
+      <table class="table">
+        <thead>
+          <tr><th>Referans seti</th><th>Tip</th><th>Hedef</th><th>Durum</th><th class="numeric">Değer sayısı</th></tr>
+        </thead>
+        <tbody>{rows}</tbody>
+      </table>
+    </div>"""
+
+
+def render_hedef_ozet_seridi(
+    config: AppConfig, rules: list[PublishRule], rule_counts: dict[str, int]
+) -> str:
+    if not config.qradar_targets:
+        return '<div class="empty-state">Henüz QRadar hedefi eklenmedi. Gelişmiş sekmesinden ekleyebilirsin.</div>'
+    cards = "".join(render_hedef_ozet_karti(target, rules, rule_counts) for target in config.qradar_targets)
+    return f'<div class="target-summary-strip">{cards}</div>'
+
+
+def render_hedef_ozet_karti(
+    target: QRadarTargetConfig, rules: list[PublishRule], rule_counts: dict[str, int]
+) -> str:
+    target_rules = [rule for rule in rules if rule.target_name == target.name]
+    locked = sum(1 for rule in target_rules if rule.reference_set_created)
+    draft = len(target_rules) - locked
+    total_values = sum(rule_counts.get(rule.name, 0) for rule in target_rules)
+    ready = target_is_configured(target)
+    status_badge = (
+        '<span class="badge badge-success">Hazır</span>'
+        if ready
+        else '<span class="badge badge-warning">Ayarlanmadı</span>'
+    )
+    return f"""
+    <div class="target-summary-card">
+      <div class="target-summary-head">
+        <strong>{html.escape(target.name)}</strong>
+        {status_badge}
+      </div>
+      <div class="detail-grid">
+        <div class="detail-row"><span class="detail-label">Referans seti</span><span class="detail-value">{len(target_rules)}</span></div>
+        <div class="detail-row"><span class="detail-label">Değer</span><span class="detail-value">{total_values:,}</span></div>
+        <div class="detail-row"><span class="detail-label">Hazır</span><span class="detail-value">{locked}</span></div>
+        <div class="detail-row"><span class="detail-label">Taslak</span><span class="detail-value">{draft}</span></div>
+      </div>
+    </div>"""
+
+
+def render_referans_seti_satiri(rule: PublishRule, rule_counts: dict[str, int]) -> str:
+    lifecycle_badge = (
+        '<span class="badge badge-success">Hazır</span>'
+        if rule.reference_set_created
+        else '<span class="badge badge-warning">Taslak</span>'
+    )
+    type_badge = (
+        '<span class="badge badge-info">IP</span>'
+        if rule.indicator_type == "ip"
+        else '<span class="badge badge-accent">Domain</span>'
+    )
+    count = rule_counts.get(rule.name, 0)
+    slot_id = f"referans-detay-{_dom_safe_id(rule.reference_set)}"
+    return f"""
+    <tr class="referans-satiri">
       <td>
-        <form method="post" class="inline-form">
-          <input type="hidden" name="tab" value="sets">
-          <input type="hidden" name="action" value="delete_reference_value">
-          <input type="hidden" name="reference_set" value="{html.escape(reference_set)}">
+        <button type="button" class="referans-ac-kapa" data-set="{html.escape(rule.reference_set)}" data-slot="{slot_id}">
+          {html.escape(rule.reference_set)}
+        </button>
+      </td>
+      <td>{type_badge}</td>
+      <td>{html.escape(rule.target_name)}</td>
+      <td>{lifecycle_badge}</td>
+      <td class="numeric">{count:,}</td>
+    </tr>
+    <tr class="referans-detay-satiri" style="display:none">
+      <td colspan="5"><div id="{slot_id}" class="referans-detay-slot"></div></td>
+    </tr>"""
+
+
+def render_referans_seti_detay(config: AppConfig, rule: PublishRule, params: dict[str, str]) -> str:
+    lifecycle_label = "Hazır" if rule.reference_set_created else "Taslak"
+    body = render_referans_seti_detay_govde(config, rule, params, is_fragment=False)
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">{html.escape(rule.reference_set)}</h1>
+        <p class="page-subtitle">{html.escape(rule.name)} kuralı · {html.escape(rule.target_name)} · {lifecycle_label}</p>
+      </div>
+      <a class="btn btn-secondary" href="/?tab=referans-setleri" data-nav>Geri</a>
+    </div>
+    {body}"""
+
+
+def render_referans_seti_detay_govde(
+    config: AppConfig, rule: PublishRule, params: dict[str, str], is_fragment: bool
+) -> str:
+    # is_fragment=True is the lazy-loaded accordion path (Referans Setleri
+    # list stays on screen, this content drops into that row's expand slot)
+    # — every embedded form needs both a `fragment=1` marker (so the server
+    # keeps returning this same bare fragment, not the full page-header'd
+    # view) and a `data-target` pointing at that specific slot (so the
+    # generic AJAX machinery updates just this slot instead of swapping the
+    # whole Referans Setleri tab, which is what happens with no data-target).
+    content = load_reference_set_content(config, rule)
+    search = params.get("q", "")
+    rows = filter_reference_rows(content.rows, search) if content else []
+
+    error_html = ""
+    if content and content.error:
+        error_html = f'<div class="form-error">İçerik alınamadı: {html.escape(content.error)}</div>'
+
+    slot_id = f"referans-detay-{_dom_safe_id(rule.reference_set)}"
+    target_attr = f' data-target="#{slot_id}"' if is_fragment else ""
+    fragment_field = '<input type="hidden" name="fragment" value="1">' if is_fragment else ""
+
+    value_rows = "".join(render_referans_deger_satiri(rule, row, is_fragment) for row in rows[:500])
+    if not value_rows:
+        value_rows = '<tr><td colspan="4" class="text-muted">Eşleşen değer yok.</td></tr>'
+    note = ""
+    if len(rows) > 500:
+        note = f'<div class="settings-panel-note">İlk 500 değer gösteriliyor, toplam {len(rows)}.</div>'
+
+    total_count = content.total_count if content else 0
+    ttl_note = ""
+    if config.publish_mode == "qradar":
+        timeout_label = "son görülmeden" if rule.timeout_type == "LAST_SEEN" else "ilk görülmeden"
+        ttl_note = f'<div class="settings-panel-note">Bu set için: {html.escape(rule.time_to_live)}, {timeout_label} itibaren — QRadar bir değeri bu süre boyunca hiçbir beslemede görmezse otomatik siler. Aşağıdaki "Son görülme" sütunu QRadar\'ın kendi kaydıdır.</div>'
+
+    return f"""
+    {error_html}
+    <div class="kpi-modules">
+      <div class="kpi-module">
+        <div class="kpi-module-hdr"><div class="kpi-module-name">Toplam değer</div></div>
+        <div class="kpi-module-stats"><div class="kpi-stat"><div class="kpi-stat-val">{total_count:,}</div><div class="kpi-stat-lbl">{"ip" if rule.indicator_type == "ip" else "domain"}</div></div></div>
+      </div>
+    </div>
+    {ttl_note}
+
+    <div class="settings-panel">
+      <div style="padding:16px; display:flex; flex-direction:column; gap:12px">
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:end">
+          <form method="get"{target_attr} style="display:flex; gap:8px; align-items:end; flex:1; min-width:200px">
+            <input type="hidden" name="tab" value="referans-setleri">
+            <input type="hidden" name="set" value="{html.escape(rule.reference_set)}">
+            {fragment_field}
+            <div class="form-group" style="flex:1">
+              <label class="form-label">Değerlerde ara</label>
+              <input class="form-input" type="text" name="q" value="{html.escape(search)}" placeholder="ör. 1.2.3.4">
+            </div>
+            <button type="submit" class="btn btn-secondary">Ara</button>
+          </form>
+          <form method="post"{target_attr} style="margin:0">
+            <input type="hidden" name="tab" value="referans-setleri">
+            <input type="hidden" name="set" value="{html.escape(rule.reference_set)}">
+            {fragment_field}
+            <input type="hidden" name="reference_set" value="{html.escape(rule.reference_set)}">
+            <button type="submit" name="action" value="refresh_reference_set" class="btn btn-secondary">Yenile</button>
+          </form>
+        </div>
+        <form method="post"{target_attr} style="display:flex; gap:8px; align-items:end; flex-wrap:wrap">
+          <input type="hidden" name="tab" value="referans-setleri">
+          <input type="hidden" name="set" value="{html.escape(rule.reference_set)}">
+          {fragment_field}
+          <input type="hidden" name="reference_set" value="{html.escape(rule.reference_set)}">
+          <div class="form-group" style="flex:1; min-width:220px">
+            <label class="form-label">Elle değer ekle (satır satır veya virgülle)</label>
+            <textarea class="form-input form-textarea" name="reference_values" rows="2" placeholder="ör. 1.2.3.4, evil.example.com"></textarea>
+          </div>
+          <button type="submit" name="action" value="add_reference_values" class="btn btn-primary">Ekle</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="table-wrapper">
+      <table class="table">
+        <thead><tr><th>Değer</th><th>Kaynak</th><th>Son görülme</th><th></th></tr></thead>
+        <tbody>{value_rows}</tbody>
+      </table>
+    </div>
+    {note}
+
+    {render_haric_tutulanlar(rule, "referans-setleri", {"set": rule.reference_set, **({"fragment": "1"} if is_fragment else {})}, data_target=(f"#{slot_id}" if is_fragment else None))}
+    """
+
+
+def render_referans_deger_satiri(rule: PublishRule, row: ReferenceSetRow, is_fragment: bool = False) -> str:
+    slot_id = f"referans-detay-{_dom_safe_id(rule.reference_set)}"
+    target_attr = f' data-target="#{slot_id}"' if is_fragment else ""
+    fragment_field = '<input type="hidden" name="fragment" value="1">' if is_fragment else ""
+    return f"""
+    <tr>
+      <td>{html.escape(row.value)}
+        <button type="button" class="btn-copy-inline" data-copy="{html.escape(row.value)}" onclick="return copyFromAttr(this)">Kopyala</button>
+      </td>
+      <td class="text-muted">{html.escape(row.source)}</td>
+      <td class="text-muted">{html.escape(row.last_seen or row.first_seen)}</td>
+      <td>
+        <form method="post"{target_attr} style="margin:0">
+          <input type="hidden" name="tab" value="referans-setleri">
+          <input type="hidden" name="set" value="{html.escape(rule.reference_set)}">
+          {fragment_field}
+          <input type="hidden" name="reference_set" value="{html.escape(rule.reference_set)}">
           <input type="hidden" name="reference_value" value="{html.escape(row.value)}">
-          <input type="hidden" name="reference_search" value="{html.escape(search)}">
-          <button type="submit" class="danger-button">Delete</button>
+          <button type="submit" name="action" value="delete_reference_value" class="btn-ghost-sm"
+            data-confirm="{html.escape(row.value)} değeri silinsin mi? Besleme hâlâ bildiriyorsa, tekrar eklenmemesi için hariç tutulanlar listesine alınacak."
+            onclick="return confirmDelete(this)">Sil</button>
         </form>
       </td>
     </tr>"""
 
 
-def confidence_label(min_confidence: int) -> str:
-    if min_confidence >= 80:
-        return "high confidence"
-    if min_confidence >= 60:
-        return "medium confidence"
-    return "low confidence"
-
-
-def render_sources_panel(config: AppConfig) -> str:
-    source_rows = "\n".join(render_source_row(config, name) for name in BUILTIN_SOURCES)
-    return f"""
-    <form method="post" class="panel-stack">
-      <input type="hidden" name="tab" value="sources">
-      <input type="hidden" name="sources_present" value="1">
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Feeds</h2>
-          <button type="submit" name="action" value="save">Save sources</button>
-        </div>
-        <div class="sources">{source_rows}</div>
-      </section>
-    </form>"""
-
-
-def render_rules_panel(config: AppConfig, selected_rule_index: int) -> str:
-    if config.publish_rules:
-        selected_rule_index = max(0, min(selected_rule_index, len(config.publish_rules) - 1))
-    rule_tabs = "\n".join(
-        render_rule_tab(rule, index, selected_rule_index)
-        for index, rule in enumerate(config.publish_rules)
+def render_gelismis_tab(config: AppConfig, params: dict[str, str]) -> str:
+    auth_enabled = bool(_ui_password())
+    auth_note = (
+        "Giriş şifresi aktif (QRADAR_CTI_SYNC_UI_PASSWORD tanımlı)."
+        if auth_enabled
+        else "Giriş şifresi tanımlanmadı — bu ekrana ağdaki herkes erişebilir. "
+        "Ortam değişkeni olarak QRADAR_CTI_SYNC_UI_PASSWORD tanımlayarak bir şifre ekleyebilirsin."
     )
-    editor = render_selected_rule_editor(config, selected_rule_index)
-    new_rule = render_new_rule_panel(config)
-    return f"""
-    <section class="rules-layout">
-      <section class="panel compact">
-        <div class="panel-head"><h2>Reference set rules</h2></div>
-        <p class="panel-note">Each rule owns one reference set. Create the reference set name here before the first push to QRadar.</p>
-        <div class="rule-tabs">{rule_tabs or "<p class=\"muted\">No rules yet.</p>"}</div>
-        {new_rule}
-      </section>
-      <div class="panel-stack">
-        {editor}
-      <form method="post" class="panel compact">
-        <input type="hidden" name="tab" value="rules">
-        <div class="panel-head"><h2>Scheduler baseline</h2></div>
-        <div class="grid two">
-          {input_field("Global preview confidence floor", "min_confidence", config.min_confidence, "number")}
-          {input_field("Feed update interval seconds", "poll_interval_seconds", config.poll_interval_seconds, "number")}
-          {input_field("QRadar reference refresh seconds", "reference_refresh_interval_seconds", config.reference_refresh_interval_seconds, "number")}
-        </div>
-        <div class="button-row form-actions">
-          <button type="submit" name="action" value="save">Save scheduler</button>
-        </div>
-      </form>
-      </div>
-    </section>"""
+    auth_badge = (
+        '<span class="badge badge-success">Aktif</span>'
+        if auth_enabled
+        else '<span class="badge badge-warning">Kapalı</span>'
+    )
 
-
-def render_rule_tab(rule: PublishRule, index: int, selected_rule_index: int) -> str:
-    active = "active" if index == selected_rule_index else ""
-    enabled = "On" if rule.enabled else "Off"
     return f"""
-    <a class="rule-tab {active}" href="/?tab=rules&amp;rule={index}">
-      <span class="set-type">{html.escape(rule.indicator_type.upper())}</span>
+    <div class="page-header">
       <div>
-        <strong>{html.escape(rule.reference_set)}</strong>
-        <span>{html.escape(confidence_label(rule.min_confidence))} - {enabled}</span>
+        <h1 class="page-title">Gelişmiş</h1>
+        <p class="page-subtitle">Günlük akışın dışında kalan ayarlar: QRadar hedefleri, zamanlayıcı ve oturum güvenliği.</p>
       </div>
-    </a>"""
-
-
-def render_selected_rule_editor(config: AppConfig, selected_rule_index: int) -> str:
-    if not config.publish_rules:
-        return """
-        <section class="panel">
-          <div class="panel-head"><h2>No rule selected</h2></div>
-          <p class="muted">Create a reference set rule to start managing QRadar reference sets.</p>
-        </section>"""
-    selected_rule_index = max(0, min(selected_rule_index, len(config.publish_rules) - 1))
-    rule = config.publish_rules[selected_rule_index]
-    target_options = "".join(
-        f"<option value=\"{html.escape(target.name)}\" {'selected' if target.name == rule.target_name else ''}>"
-        f"{html.escape(target.name)}</option>"
-        for target in config.qradar_targets
-    )
-    source_options = "".join(
-        f"<option value=\"{html.escape(name)}\" {'selected' if name in rule.source_names else ''}>"
-        f"{html.escape(name)}</option>"
-        for name in BUILTIN_SOURCES
-    )
-    return f"""
-    <form method="post" class="panel">
-      <input type="hidden" name="tab" value="rules">
-      <input type="hidden" name="rule_index" value="{selected_rule_index}">
-      <div class="panel-head">
-        <div>
-          <h2>{html.escape(rule.reference_set)}</h2>
-          <p class="panel-subtitle">{html.escape(rule.name)} - {html.escape(confidence_label(rule.min_confidence))}</p>
-        </div>
-        <label class="check">
-          <input type="hidden" name="rule_enabled_present" value="1">
-          <input type="checkbox" name="rule_enabled" {"checked" if rule.enabled else ""}>
-          <span>Manage this set</span>
-        </label>
-      </div>
-      <div class="rule-section-label">Reference set identity</div>
-      <div class="grid rule-grid identity-grid">
-        {text_field("Rule display name", "rule_name", rule.name)}
-        {text_field("Reference set name", "rule_reference_set", rule.reference_set)}
-        <label class="field">
-          <span>Target QRadar</span>
-          <select name="rule_target_name">{target_options}</select>
-        </label>
-        <label class="field">
-          <span>IOC type</span>
-          <select name="rule_indicator_type">
-            <option value="ip" {"selected" if rule.indicator_type == "ip" else ""}>IP reference set</option>
-            <option value="domain" {"selected" if rule.indicator_type == "domain" else ""}>Domain reference set</option>
-          </select>
-        </label>
-      </div>
-      <div class="rule-section-label">Publish conditions</div>
-      <div class="grid rule-grid">
-        {input_field("Minimum confidence", "rule_min_confidence", rule.min_confidence, "number")}
-        {input_field("Minimum source matches", "rule_min_source_matches", rule.min_source_matches, "number")}
-        {text_field("Reference set TTL", "rule_time_to_live", rule.time_to_live)}
-        <label class="field">
-          <span>Timeout type</span>
-          <select name="rule_timeout_type">
-            <option value="LAST_SEEN" {"selected" if rule.timeout_type == "LAST_SEEN" else ""}>LAST_SEEN</option>
-            <option value="FIRST_SEEN" {"selected" if rule.timeout_type == "FIRST_SEEN" else ""}>FIRST_SEEN</option>
-          </select>
-        </label>
-      </div>
-      <label class="field">
-        <span>Feed scope for this reference set</span>
-        <select name="rule_sources" multiple size="5">{source_options}</select>
-      </label>
-      <div class="button-row form-actions">
-        <button type="submit" name="action" value="save_rule">Save rule</button>
-        <button type="submit" name="action" value="delete_rule" class="danger-button">Delete rule</button>
-      </div>
-    </form>"""
-
-
-def render_new_rule_panel(config: AppConfig) -> str:
-    target_options = "".join(
-        f"<option value=\"{html.escape(target.name)}\">{html.escape(target.name)}</option>"
-        for target in config.qradar_targets
-    )
-    return f"""
-    <form method="post" class="new-rule-box">
-      <input type="hidden" name="tab" value="rules">
-      <div class="rule-section-label">New reference set</div>
-      {text_field("Reference set name before first push", "new_reference_set", "")}
-      {text_field("Rule display name", "new_rule_name", "")}
-      <div class="grid two">
-        <label class="field">
-          <span>IOC type</span>
-          <select name="new_indicator_type">
-            <option value="ip">IP reference set</option>
-            <option value="domain">Domain reference set</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Target QRadar</span>
-          <select name="new_target_name">{target_options}</select>
-        </label>
-        {input_field("Minimum confidence", "new_min_confidence", 80, "number")}
-        {input_field("Minimum source matches", "new_min_source_matches", 1, "number")}
-      </div>
-      <button type="submit" name="action" value="add_rule">Create rule</button>
-    </form>"""
-
-
-def render_publishing_panel(config: AppConfig) -> str:
-    target_rows = "\n".join(
-        render_target_row(target, index)
-        for index, target in enumerate(config.qradar_targets)
-    )
-    return f"""
-    <form method="post" class="panel-stack">
-      <input type="hidden" name="tab" value="publishing">
-      <input type="hidden" name="targets_present" value="1">
-      <input type="hidden" name="target_count" value="{len(config.qradar_targets)}">
-      <section class="panel">
-        <div class="panel-head">
-          <h2>QRadar targets</h2>
-          <div class="button-row">
-            <button type="submit" name="action" value="save">Save targets</button>
-            <button type="submit" name="add_target" value="1" class="ghost-button">Add target</button>
-          </div>
-        </div>
-        <div class="target-list">{target_rows}</div>
-      </section>
-      <section class="panel compact">
-        <div class="panel-head"><h2>Local output</h2></div>
-        <div class="grid two">
-          {text_field("Output directory", "output_dir", config.output_dir)}
-          {text_field("File output path", "file_output_path", config.file_output_path)}
-        </div>
-        <div class="settings-row">
-          <label class="field mode-field">
-            <span>Publish mode</span>
-            <select name="publish_mode">
-              <option value="file" {"selected" if config.publish_mode == "file" else ""}>file</option>
-              <option value="qradar" {"selected" if config.publish_mode == "qradar" else ""}>qradar</option>
-            </select>
-          </label>
-        </div>
-      </section>
-    </form>"""
-
-
-def render_preview_panel(config: AppConfig, preview: PreviewResult | None) -> str:
-    preview_html = render_preview(preview) if preview else render_empty_preview()
-    return f"""
-    <form method="post" class="panel-stack">
-      <input type="hidden" name="tab" value="preview">
-      <section class="panel">
-        <div class="panel-head">
-          <h2>Collected intelligence</h2>
-          <div class="button-row">
-            <button type="submit" name="action" value="preview">Preview feeds</button>
-            <button type="submit" name="action" value="publish_file" class="ghost-button">Publish to file</button>
-            <button type="submit" name="action" value="publish_qradar" class="ghost-button">Publish to QRadar</button>
-          </div>
-        </div>
-        {preview_html}
-      </section>
-    </form>"""
-
-
-def render_rule_row(config: AppConfig, rule: PublishRule, index: int) -> str:
-    target_options = "".join(
-        f"<option value=\"{html.escape(target.name)}\" {'selected' if target.name == rule.target_name else ''}>"
-        f"{html.escape(target.name)}</option>"
-        for target in config.qradar_targets
-    )
-    source_options = "".join(
-        f"<option value=\"{html.escape(name)}\" {'selected' if name in rule.source_names else ''}>"
-        f"{html.escape(name)}</option>"
-        for name in BUILTIN_SOURCES
-    )
-    return f"""
-    <section class="rule-card">
-      <div class="rule-card-head">
-        <div class="rule-title">
-          <span class="set-type">{html.escape(rule.indicator_type.upper())}</span>
-          <div>
-            <h3>{html.escape(rule.reference_set)}</h3>
-            <p>{html.escape(confidence_label(rule.min_confidence))} - {rule.min_confidence}+ confidence - {rule.min_source_matches}+ source match</p>
-          </div>
-        </div>
-        <label class="check">
-          <input type="hidden" name="rule_enabled_{index}_present" value="1">
-          <input type="checkbox" name="rule_enabled_{index}" {"checked" if rule.enabled else ""}>
-          <span>Manage this set</span>
-        </label>
-      </div>
-      <div class="rule-section-label">Reference set identity</div>
-      <div class="grid rule-grid identity-grid">
-        {text_field("Rule name", f"rule_name_{index}", rule.name)}
-        {text_field("Reference set", f"rule_reference_set_{index}", rule.reference_set)}
-        <label class="field">
-          <span>Target QRadar</span>
-          <select name="rule_target_name_{index}">{target_options}</select>
-        </label>
-        <label class="field">
-          <span>IOC type</span>
-          <select name="rule_indicator_type_{index}">
-            <option value="ip" {"selected" if rule.indicator_type == "ip" else ""}>IP reference set</option>
-            <option value="domain" {"selected" if rule.indicator_type == "domain" else ""}>Domain reference set</option>
-          </select>
-        </label>
-      </div>
-      <div class="rule-section-label">Publish conditions</div>
-      <div class="grid rule-grid">
-        {input_field("Minimum confidence", f"rule_min_confidence_{index}", rule.min_confidence, "number")}
-        {input_field("Minimum source matches", f"rule_min_source_matches_{index}", rule.min_source_matches, "number")}
-        {text_field("Reference set TTL", f"rule_time_to_live_{index}", rule.time_to_live)}
-        <label class="field">
-          <span>Timeout type</span>
-          <select name="rule_timeout_type_{index}">
-            <option value="LAST_SEEN" {"selected" if rule.timeout_type == "LAST_SEEN" else ""}>LAST_SEEN</option>
-            <option value="FIRST_SEEN" {"selected" if rule.timeout_type == "FIRST_SEEN" else ""}>FIRST_SEEN</option>
-          </select>
-        </label>
-      </div>
-      <label class="field">
-        <span>Feed scope for this reference set</span>
-        <select name="rule_sources_{index}" multiple size="4">{source_options}</select>
-      </label>
-    </section>"""
-
-
-def render_target_row(target: QRadarTargetConfig, index: int) -> str:
-    return f"""
-    <section class="rule-card">
-      <div class="rule-card-head">
-        <h3>{html.escape(target.name)}</h3>
-        <label class="check">
-          <input type="hidden" name="target_verify_tls_{index}_present" value="1">
-          <input type="checkbox" name="target_verify_tls_{index}" {"checked" if target.verify_tls else ""}>
-          <span>Verify TLS</span>
-        </label>
-      </div>
-      <div class="grid two">
-        {text_field("Target name", f"target_name_{index}", target.name)}
-        {text_field("QRadar base URL", f"target_base_url_{index}", target.base_url)}
-        {text_field("QRadar API version", f"target_api_version_{index}", target.api_version)}
-        {password_field("QRadar SEC token", f"target_api_token_{index}", target.api_token)}
-      </div>
-    </section>"""
-
-
-def render_source_row(config: AppConfig, name: str) -> str:
-    definition = BUILTIN_SOURCES[name]
-    source_config = next((item for item in config.sources if item.name == name), None)
-    enabled = source_config.enabled if source_config else True
-    weight = source_config.weight if source_config else definition.default_weight
-    interval = source_config.interval_seconds if source_config else definition.default_interval_seconds
-    return f"""
-    <div class="source-row">
-      <label class="check source-name">
-        <input type="checkbox" name="sources" value="{html.escape(name)}" {"checked" if enabled else ""}>
-        <span>{html.escape(name)}</span>
-      </label>
-      <span class="badge">{html.escape(definition.indicator_hint)}</span>
-      <label>Weight <input type="number" name="weight_{html.escape(name)}" value="{weight}" min="1" max="100"></label>
-      <label>Interval <input type="number" name="interval_{html.escape(name)}" value="{interval}" min="1"></label>
-    </div>"""
-
-
-def render_preview(preview: PreviewResult) -> str:
-    publishable_ip = {
-        item.value
-        for items in preview.rule_matches.values()
-        for item in items
-        if item.indicator_type == "ip"
-    }
-    publishable_domain = {
-        item.value
-        for items in preview.rule_matches.values()
-        for item in items
-        if item.indicator_type == "domain"
-    }
-    rule_tables = "".join(
-        render_ioc_table(f"Rule: {rule_name}", items)
-        for rule_name, items in preview.rule_matches.items()
-    )
-    return f"""
-    <div class="metrics">
-      <div><strong>{len(preview.unique["ip"])}</strong><span>unique IP</span></div>
-      <div><strong>{len(publishable_ip)}</strong><span>publishable IP</span></div>
-      <div><strong>{len(preview.unique["domain"])}</strong><span>unique domain</span></div>
-      <div><strong>{len(publishable_domain)}</strong><span>publishable domain</span></div>
     </div>
-    {render_source_counts(preview)}
-    <div class="tables">
-      {rule_tables}
+
+    {render_qradar_hedefleri_paneli(config)}
+    {render_zamanlayici_paneli(config)}
+    {render_dislama_listesi_paneli(config)}
+
+    <div class="settings-panel">
+      <div class="settings-panel-header">
+        <span class="settings-panel-title">Oturum güvenliği</span>
+        {auth_badge}
+      </div>
+      <p class="settings-panel-note">{auth_note}</p>
     </div>
-    {render_errors(preview.source_errors)}
     """
 
 
-def render_empty_preview() -> str:
-    return "<p class=\"muted\">Run a preview to collect enabled feeds and see publishable indicators.</p>"
+def render_dislama_listesi_paneli(config: AppConfig) -> str:
+    values = sorted(config.global_excluded_values)
+    rows = "".join(render_dislama_satiri(value) for value in values)
+    if not rows:
+        rows = '<div class="empty-state">Hiçbir değer kalıcı olarak dışlanmadı.</div>'
+    return f"""
+    <div class="settings-panel">
+      <div class="settings-panel-header">
+        <span class="settings-panel-title">Kalıcı dışlama listesi ({len(values)})</span>
+      </div>
+      <p class="settings-panel-note">Buradaki bir IP/domain, hangi besleme veya kural bildirirse bildirsin artık hiçbir zaman yayınlanmaz — CTI Verisi'nde bir değeri FP olarak işaretlemenin en kesin yolu budur. Bu, bir kuralın kendi dışlama listesinden (bir referans-set değerini silince oluşan, sadece o kurala özel liste) farklıdır.</p>
+      <form method="post" style="padding:0 16px 16px; display:flex; gap:8px; align-items:end; flex-wrap:wrap">
+        <input type="hidden" name="tab" value="gelismis">
+        <div class="form-group" style="flex:1; min-width:200px">
+          <label class="form-label">IP veya domain ekle</label>
+          <input class="form-input" type="text" name="global_value" placeholder="ör. 203.0.113.5 veya kotu.example.com">
+        </div>
+        <button type="submit" name="action" value="add_global_excluded_value" class="btn btn-primary">Ekle</button>
+      </form>
+      <ul class="settings-list">{rows}</ul>
+    </div>"""
 
 
-def render_source_counts(preview: PreviewResult) -> str:
+def render_dislama_satiri(value: str) -> str:
+    return f"""
+    <li>
+      <span>{html.escape(value)}</span>
+      <form method="post" style="margin:0">
+        <input type="hidden" name="tab" value="gelismis">
+        <input type="hidden" name="global_value" value="{html.escape(value)}">
+        <button type="submit" name="action" value="remove_global_excluded_value" class="btn-ghost-sm"
+          data-confirm="{html.escape(value)} dışlama listesinden çıkarılsın mı? Beslemeler bunu bildirirse tekrar yayınlanabilir hale gelir."
+          onclick="return confirmDelete(this)">Kaldır</button>
+      </form>
+    </li>"""
+
+
+def filter_audit_entries(entries: list[dict], action_filter: str, search: str) -> list[dict]:
+    needle = search.strip().lower()
+    result = entries
+    if action_filter:
+        result = [entry for entry in result if entry.get("action") == action_filter]
+    if needle:
+        result = [
+            entry
+            for entry in result
+            if needle in str(entry.get("detail", "")).lower() or needle in str(entry.get("actor", "")).lower()
+        ]
+    return result
+
+
+def render_audit_tab(config: AppConfig, params: dict[str, str]) -> str:
+    audit_search = params.get("audit_search", "")
+    audit_action = params.get("audit_action", "")
+
+    entries = load_audit_entries(config)
+    action_options = sorted({entry.get("action", "") for entry in entries if entry.get("action")})
+    matches = filter_audit_entries(entries, audit_action, audit_search)
+
     rows = "".join(
-        f"<tr><td>{html.escape(name)}</td><td>{count}</td></tr>"
-        for name, count in sorted(preview.source_counts.items())
-    )
-    return f"<table><thead><tr><th>Source</th><th>Records</th></tr></thead><tbody>{rows}</tbody></table>"
-
-
-def render_ioc_table(title: str, items: list[AggregatedIOC]) -> str:
-    rows = "".join(
-        "<tr>"
-        f"<td>{html.escape(item.value)}</td>"
-        f"<td>{item.confidence}</td>"
-        f"<td>{len(item.sources)}</td>"
-        f"<td>{html.escape(', '.join(sorted(item.sources)))}</td>"
-        "</tr>"
-        for item in items[:200]
+        f"""
+    <tr>
+      <td class="text-muted">{html.escape(relative_time_label(entry.get("ts")))}</td>
+      <td>{html.escape(str(entry.get("actor", "")))}</td>
+      <td>{html.escape(str(entry.get("action", "")))}</td>
+      <td class="text-muted">{html.escape(str(entry.get("detail", "")))}</td>
+    </tr>"""
+        for entry in matches[:300]
     )
     if not rows:
-        rows = "<tr><td colspan=\"4\" class=\"muted\">No matching indicators</td></tr>"
-    return (
-        f"<div><h3>{html.escape(title)}</h3>"
-        "<table><thead><tr><th>Indicator</th><th>Confidence</th><th>Sources</th><th>Source names</th></tr></thead>"
-        f"<tbody>{rows}</tbody></table></div>"
+        rows = '<tr><td colspan="4" class="text-muted">Kayıt yok.</td></tr>'
+    note = ""
+    if len(matches) > 300:
+        note = f'<div class="settings-panel-note">İlk 300 kayıt gösteriliyor, toplam {len(matches)}.</div>'
+
+    action_option_html = "".join(
+        f'<option value="{html.escape(a)}" {"selected" if a == audit_action else ""}>{html.escape(a)}</option>'
+        for a in action_options
     )
 
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Audit</h1>
+        <p class="page-subtitle">Bu ekrandaki her giriş kalıcı bir kayıttır — silinemez veya düzenlenemez. Giriş/çıkışlar, kural ve besleme değişiklikleri, taramalar ve yayın aksiyonları burada listelenir.</p>
+      </div>
+    </div>
 
-def render_errors(errors: dict[str, str]) -> str:
-    if not errors:
-        return ""
+    <form method="get" class="settings-panel">
+      <input type="hidden" name="tab" value="audit">
+      <div style="padding:16px; display:flex; gap:12px; flex-wrap:wrap; align-items:end">
+        <div class="form-group" style="min-width:200px">
+          <label class="form-label">Aksiyon</label>
+          <select class="form-input" name="audit_action">
+            <option value="">Hepsi</option>
+            {action_option_html}
+          </select>
+        </div>
+        <div class="form-group" style="flex:1; min-width:200px">
+          <label class="form-label">Ara (kim, ne)</label>
+          <input class="form-input" type="text" name="audit_search" value="{html.escape(audit_search)}" placeholder="ör. admin, kural adı">
+        </div>
+        <button type="submit" class="btn btn-secondary">Filtrele</button>
+      </div>
+    </form>
+
+    <div class="settings-panel">
+      <div class="settings-panel-header"><span class="settings-panel-title">Kayıtlar ({len(matches):,})</span></div>
+      <div class="table-wrapper">
+        <table class="table">
+          <thead><tr><th>Zaman</th><th>Kim</th><th>Aksiyon</th><th>Detay</th></tr></thead>
+          <tbody>{rows}</tbody>
+        </table>
+      </div>
+    </div>
+    {note}
+    """
+
+
+def render_qradar_hedefleri_paneli(config: AppConfig) -> str:
+    target_count = len(config.qradar_targets)
     rows = "".join(
-        f"<tr><td>{html.escape(name)}</td><td>{html.escape(error)}</td></tr>"
-        for name, error in sorted(errors.items())
+        render_hedef_satiri(target, index) for index, target in enumerate(config.qradar_targets)
     )
-    return f"<h3>Source errors</h3><table><tbody>{rows}</tbody></table>"
+    if not rows:
+        rows = '<div class="empty-state">Henüz QRadar hedefi eklenmedi.</div>'
+
+    return f"""
+    <div class="settings-panel">
+      <div class="settings-panel-header">
+        <span class="settings-panel-title">QRadar hedefleri ({target_count})</span>
+      </div>
+      <p class="settings-panel-note">Her hedef bağımsız bir QRadar'a karşılık gelir; kurallar hangi hedefe yayın yapacağını seçer. Bir hedefi kaldırmak için adını ve adresini boşaltıp Kaydet'e bas.</p>
+      <form method="post" style="padding:16px; display:flex; flex-direction:column; gap:14px">
+        <input type="hidden" name="tab" value="gelismis">
+        <input type="hidden" name="targets_present" value="1">
+        <input type="hidden" name="target_count" value="{target_count}">
+        {rows}
+        <div style="display:flex; gap:8px">
+          <button type="submit" name="action" value="save_targets" class="btn btn-primary">Kaydet</button>
+          <button type="submit" name="add_target" value="1" class="btn btn-secondary">+ Hedef ekle</button>
+        </div>
+      </form>
+    </div>"""
 
 
-def input_field(label: str, name: str, value: int, field_type: str) -> str:
-    return (
-        f"<label class=\"field\"><span>{html.escape(label)}</span>"
-        f"<input type=\"{field_type}\" name=\"{html.escape(name)}\" value=\"{value}\" min=\"1\"></label>"
+def render_hedef_satiri(target: QRadarTargetConfig, index: int) -> str:
+    ready = target_is_configured(target)
+    status_badge = (
+        '<span class="badge badge-success">Hazır</span>'
+        if ready
+        else '<span class="badge badge-warning">Ayarlanmadı</span>'
     )
+    return f"""
+    <div class="settings-panel" style="margin:0; background:var(--bg-1)">
+      <div class="settings-panel-header">
+        <span class="settings-panel-title">{html.escape(target.name) or f"Hedef {index + 1}"}</span>
+        {status_badge}
+      </div>
+      <div style="padding:14px 16px; display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:12px">
+        <div class="form-group">
+          <label class="form-label">Ad</label>
+          <input class="form-input" type="text" name="target_name_{index}" value="{html.escape(target.name)}">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Taban URL</label>
+          <input class="form-input" type="text" name="target_base_url_{index}" value="{html.escape(target.base_url)}" placeholder="https://qradar.ornek.local">
+        </div>
+        <div class="form-group">
+          <label class="form-label">API Token</label>
+          <input class="form-input" type="password" name="target_api_token_{index}" value="" placeholder="Değiştirmek için gir, boş = mevcut token korunur" autocomplete="new-password">
+        </div>
+        <div class="form-group">
+          <label class="form-label">API sürümü</label>
+          <input class="form-input" type="text" name="target_api_version_{index}" value="{html.escape(target.api_version)}">
+        </div>
+        <div class="form-group" style="justify-content:center">
+          <label class="check toggle">
+            <input type="hidden" name="target_verify_tls_{index}_present" value="1">
+            <input type="checkbox" name="target_verify_tls_{index}" {"checked" if target.verify_tls else ""}>
+            <span class="toggle-track"></span>
+            <span>TLS sertifikasını doğrula</span>
+          </label>
+        </div>
+      </div>
+    </div>"""
 
 
-def text_field(label: str, name: str, value: str) -> str:
-    return (
-        f"<label class=\"field\"><span>{html.escape(label)}</span>"
-        f"<input type=\"text\" name=\"{html.escape(name)}\" value=\"{html.escape(value)}\"></label>"
-    )
+def render_zamanlayici_paneli(config: AppConfig) -> str:
+    return f"""
+    <div class="settings-panel">
+      <div class="settings-panel-header">
+        <span class="settings-panel-title">Zamanlayıcı</span>
+        {'<span class="badge badge-success">Açık</span>' if config.scheduler_enabled else '<span class="badge badge-neutral">Kapalı</span>'}
+      </div>
+      <p class="settings-panel-note">Açıksa, uygulama arka planda düzenli aralıklarla otomatik tarama yapıp yayınlar. Kapalıyken yayın yalnızca Gözden Geçir ve Yayınla ekranından elle tetiklenir.</p>
+      <form method="post" style="padding:16px; display:flex; flex-direction:column; gap:14px">
+        <input type="hidden" name="tab" value="gelismis">
+        <label class="check toggle">
+          <input type="hidden" name="scheduler_enabled_present" value="1">
+          <input type="checkbox" name="scheduler_enabled" {"checked" if config.scheduler_enabled else ""}>
+          <span class="toggle-track"></span>
+          <span>Otomatik tarama ve yayını aç</span>
+        </label>
+        <div class="form-group" style="max-width:240px">
+          <label class="form-label">Tarama aralığı (saniye)</label>
+          <input class="form-input" type="number" name="poll_interval_seconds" value="{config.poll_interval_seconds}" min="60">
+          <p class="form-hint">Örn. 3600 = 1 saatte bir.</p>
+        </div>
+        <div>
+          <button type="submit" name="action" value="save_scheduler" class="btn btn-primary">Kaydet</button>
+        </div>
+      </form>
+    </div>"""
 
 
-def password_field(label: str, name: str, value: str) -> str:
-    return (
-        f"<label class=\"field\"><span>{html.escape(label)}</span>"
-        f"<input type=\"password\" name=\"{html.escape(name)}\" value=\"{html.escape(value)}\"></label>"
-    )
-
-
+# design-system/soc-ui.css, CORE sections only (DOMAIN section — MITRE/audit/
+# tier/role badges — is SOC Tracker-specific and not used here). Ported
+# verbatim rather than aliased this time; extra classes this app needs that
+# the kit doesn't define (target summary strip, excluded-values panel, filter
+# row, custom-feed row, large-batch warning) are appended at the end under
+# "App-specific additions", built from the same tokens.
 CSS = """
 :root {
-  --color-pitch-black: #141414;
-  --color-ghost-white: #f7f7f7;
-  --color-muted-ash: #aaaaaa;
-  --color-deep-grey: #0d0d0d;
-  --color-soft-stone: #737373;
-  --color-panel-background: #212121;
-  --color-skeleton-glow: #303030;
-  --color-error-red: #cb0f00;
-  --color-selected-blue: #001040;
-  --color-selected-hover-blue: #001959;
-  --color-light-button-fill: #f5f5f5;
-  --font-lausanne: 'Lausanne', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --text-caption: 13px;
-  --leading-caption: 1.43;
-  --text-body-sm: 14px;
-  --leading-body-sm: 1.43;
-  --text-body: 40px;
-  --leading-body: 1.3;
-  --font-weight-light: 300;
-  --font-weight-w450: 450;
-  --font-weight-semibold: 600;
-  --spacing-8: 8px;
-  --spacing-12: 12px;
-  --spacing-24: 24px;
-  --spacing-32: 32px;
-  --radius-lg: 8px;
+  --bg:          #0F0F0F;
+  --bg-sidebar:  #111111;
+  --bg-secondary:#161616;
+  --bg-tertiary: #1C1C1C;
+  --bg-hover:    #222222;
+  --bg-active:   #2A2A2A;
+  --bg-1:        #161616;
+
+  --border:        rgba(255,255,255,0.07);
+  --border-md:     rgba(255,255,255,0.11);
+  --border-strong: rgba(255,255,255,0.16);
+
+  --text-1: #EBEBEB;
+  --text-2: #888888;
+  --text-3: #555555;
+
+  --accent:        #5E6AD2;
+  --accent-hover:  #6B77DC;
+  --accent-subtle: rgba(94,106,210,0.12);
+
+  --green:        #2DB27D;
+  --green-subtle: rgba(45,178,125,0.12);
+  --amber:        #E8963C;
+  --amber-subtle: rgba(232,150,60,0.12);
+  --red:          #E5484D;
+  --red-subtle:   rgba(229,72,77,0.12);
+  --purple:        #A78BFA;
+  --purple-subtle: rgba(167,139,250,0.12);
+  --blue:         #60A5FA;
+  --blue-subtle:  rgba(96,165,250,0.12);
+  --teal:         #2DD4BF;
+  --teal-subtle:  rgba(45,212,191,0.12);
+
+  --font: Inter, system-ui, -apple-system, sans-serif;
+  --r-sm: 5px;
+  --r:    7px;
+  --r-lg: 10px;
 }
-* { box-sizing: border-box; }
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { font-size: 13px; }
 body {
-  margin: 0;
-  color: var(--color-ghost-white);
-  background: var(--color-pitch-black);
-  font-family: var(--font-lausanne);
-  font-size: var(--text-body-sm);
-  line-height: var(--leading-body-sm);
-  letter-spacing: 0.022em;
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text-1);
+  -webkit-font-smoothing: antialiased;
+  line-height: 1.5;
 }
 a { color: inherit; text-decoration: none; }
-.app {
-  min-height: 100vh;
-  display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
+button { font-family: inherit; cursor: pointer; }
+input, select, textarea { font-family: inherit; }
+
+.login-body {
+  display: flex; align-items: center; justify-content: center;
+  min-height: 100vh; background: var(--bg);
 }
+.login-card {
+  width: 100%; max-width: 340px;
+  background: var(--bg-secondary);
+  border: 0.5px solid var(--border-md);
+  border-radius: var(--r-lg);
+  padding: 32px 28px;
+}
+.login-logo { display: flex; align-items: center; gap: 10px; margin-bottom: 28px; }
+.login-logo-text { font-size: 15px; font-weight: 500; color: var(--text-1); }
+.login-title { font-size: 18px; font-weight: 500; margin-bottom: 6px; }
+.login-sub { font-size: 12px; color: var(--text-2); margin-bottom: 24px; }
+.login-error {
+  background: var(--red-subtle); color: var(--red);
+  border: 0.5px solid rgba(229,72,77,0.2);
+  border-radius: var(--r-sm); padding: 8px 12px; font-size: 12px; margin-bottom: 12px;
+}
+
+.app { display: flex; height: 100vh; overflow: hidden; }
 .sidebar {
-  min-height: 100vh;
-  border-right: 1px solid rgba(247, 247, 247, .08);
-  padding: var(--spacing-24) var(--spacing-12);
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacing-24);
-  background: var(--color-pitch-black);
+  width: 220px; flex-shrink: 0;
+  background: var(--bg-sidebar);
+  border-right: 0.5px solid var(--border);
+  display: flex; flex-direction: column;
+  padding: 14px 0; overflow-y: auto;
 }
-.brand {
-  display: grid;
-  grid-template-columns: 42px 1fr;
-  gap: var(--spacing-12);
-  align-items: center;
-  min-height: 48px;
+.sidebar-logo {
+  display: flex; align-items: center; gap: 9px;
+  padding: 2px 16px 16px; color: var(--text-1);
+  font-size: 14px; font-weight: 500;
 }
-.brand-mark {
-  width: 38px;
-  height: 38px;
-  display: grid;
-  place-items: center;
-  border: 1px solid rgba(247, 247, 247, .12);
-  border-radius: var(--radius-lg);
-  color: var(--color-ghost-white);
-  font-size: 13px;
-  font-weight: var(--font-weight-semibold);
+.sidebar-logo-icon { width: 22px; height: 22px; flex-shrink: 0; }
+.sidebar-section { padding: 0 8px; margin-bottom: 2px; display: flex; flex-direction: column; gap: 1px; }
+.nav-btn {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 8px 10px; border-radius: var(--r-sm);
+  background: none; border: none; color: var(--text-2);
+  font-size: 13px; cursor: pointer; text-align: left;
+  transition: background 0.15s, color 0.15s;
 }
-.brand strong {
-  display: block;
-  font-weight: var(--font-weight-semibold);
-  color: var(--color-ghost-white);
-}
-.brand span:last-child,
-.sidebar-foot span,
-.muted {
-  color: var(--color-muted-ash);
-}
-nav { display: grid; }
-.nav-item {
-  color: var(--color-muted-ash);
-  padding: var(--spacing-8);
-  border-top: 1px solid rgba(247, 247, 247, .04);
-  font-weight: var(--font-weight-w450);
-}
-.nav-item:hover {
-  color: var(--color-ghost-white);
-  background: rgba(255, 255, 255, .025);
-}
-.nav-item.active {
-  color: var(--color-ghost-white);
-  background: linear-gradient(90deg, var(--color-selected-blue), transparent 72%);
-}
-.sidebar-foot {
-  margin-top: auto;
-  display: grid;
-  gap: var(--spacing-8);
-  font-size: var(--text-caption);
-  line-height: var(--leading-caption);
-}
-.workspace {
-  min-width: 0;
-  padding: var(--spacing-24);
-}
+.nav-btn:hover { background: var(--bg-tertiary); color: var(--text-1); }
+.nav-btn.active { background: var(--bg-active); color: var(--text-1); font-weight: 500; }
+.nav-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sidebar-divider { height: 0.5px; background: var(--border); margin: 10px 16px; }
+.sidebar-bottom { margin-top: auto; padding: 0 8px; display: flex; flex-direction: column; gap: 1px; }
+
+.main-content { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
 .topbar {
-  min-height: 112px;
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: var(--spacing-24);
-  margin-bottom: var(--spacing-24);
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 24px; height: 52px; border-bottom: 0.5px solid var(--border); flex-shrink: 0;
 }
-.eyebrow {
-  margin: 0 0 var(--spacing-8);
-  color: var(--color-muted-ash);
-  font-size: var(--text-caption);
-  line-height: var(--leading-caption);
-  font-weight: var(--font-weight-w450);
+.topbar-title { font-size: 14px; font-weight: 500; color: var(--text-1); }
+.status-msg { font-size: 12px; color: var(--text-2); }
+
+.page-content { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 24px 32px; }
+.page-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+.page-title { font-size: 18px; font-weight: 600; color: var(--text-1); }
+.page-subtitle { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+
+.tab-panel { display: none; }
+.tab-panel.active { display: block; }
+
+h1, h2, h3 { letter-spacing: 0; }
+h2 { font-size: 14px; font-weight: 600; color: var(--text-1); }
+h3 { font-size: 13px; font-weight: 600; color: var(--text-1); }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 7px 14px; border-radius: var(--r-sm);
+  font-size: 12px; font-weight: 500; border: none; cursor: pointer;
+  transition: background 0.12s, opacity 0.12s, transform 0.06s; white-space: nowrap;
 }
-h1, h2, h3 { margin: 0; letter-spacing: 0; }
-h1 {
-  font-size: var(--text-body);
-  line-height: var(--leading-body);
-  font-weight: var(--font-weight-semibold);
-  letter-spacing: 0.02em;
+.btn:active { transform: scale(0.97); }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn-primary { background: var(--accent); color: #fff; }
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-secondary { background: var(--bg-active); color: var(--text-1); border: 0.5px solid var(--border-md); }
+.btn-secondary:hover { background: var(--bg-hover); }
+.btn-ghost-sm {
+  background: none; color: var(--text-2); border: 0.5px solid var(--border-md);
+  padding: 5px 10px; border-radius: var(--r-sm); font-size: 12px; cursor: pointer;
 }
-h2 {
-  font-size: 14px;
-  line-height: var(--leading-body-sm);
-  color: var(--color-ghost-white);
-  font-weight: var(--font-weight-semibold);
+.btn-ghost-sm:hover { background: var(--bg-hover); color: var(--text-1); }
+.btn-danger { background: var(--red); color: #fff; }
+.btn-danger:hover { background: #cc3d42; }
+.btn-icon {
+  background: none; border: 0.5px solid var(--border);
+  border-radius: var(--r-sm); padding: 4px 7px; font-size: 12px; color: var(--text-2); cursor: pointer;
 }
-h3 {
-  font-size: 13px;
-  line-height: var(--leading-caption);
-  color: var(--color-muted-ash);
-  font-weight: var(--font-weight-w450);
-  margin: var(--spacing-24) 0 var(--spacing-8);
+.btn-icon:hover { background: var(--bg-hover); color: var(--text-1); border-color: var(--border-md); }
+.btn-icon.danger { color: var(--red); border-color: rgba(229,72,77,0.2); }
+.btn-icon.danger:hover { background: var(--red-subtle); }
+.btn-copy-inline {
+  background: none; color: var(--text-2); border: 0.5px solid var(--border-md);
+  padding: 1px 7px; margin-left: 8px; border-radius: var(--r-sm);
+  font-size: 11px; cursor: pointer; vertical-align: middle;
 }
-.status {
-  max-width: 460px;
-  color: var(--color-muted-ash);
-  border: 1px solid rgba(247, 247, 247, .08);
-  border-radius: var(--radius-lg);
-  background: var(--color-panel-background);
-  padding: var(--spacing-12);
-  font-size: var(--text-caption);
-  line-height: var(--leading-caption);
+.btn-copy-inline:hover { background: var(--bg-hover); color: var(--text-1); }
+
+.form-input {
+  width: 100%; background: var(--bg-secondary);
+  border: 0.5px solid var(--border-md); border-radius: var(--r-sm);
+  padding: 8px 11px; color: var(--text-1); font-size: 12px; outline: none;
+  transition: border-color 0.15s; appearance: none; -webkit-appearance: none;
 }
-.panel-stack {
-  display: grid;
-  gap: var(--spacing-24);
+.form-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(94,106,210,.12); }
+.form-input::placeholder { color: var(--text-3); }
+.form-input[disabled] { opacity: 0.45; cursor: not-allowed; }
+.form-textarea { resize: vertical; min-height: 72px; line-height: 1.5; }
+.form-group { display: flex; flex-direction: column; gap: 5px; }
+.form-label { font-size: 11px; color: var(--text-2); font-weight: 500; letter-spacing: .02em; }
+.form-hint { font-size: 11px; color: var(--text-3); margin-top: 3px; }
+.form-error {
+  font-size: 12px; color: var(--red); background: var(--red-subtle);
+  border: 0.5px solid rgba(229,72,77,0.2); border-radius: var(--r-sm); padding: 8px 12px;
 }
-.panel {
-  background: var(--color-panel-background);
-  border: 1px solid rgba(247, 247, 247, .08);
-  border-radius: var(--radius-lg);
-  padding: var(--spacing-12);
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.form-col-2 { grid-column: 1 / -1; }
+.filter-row { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 16px; }
+.check { display: inline-flex; align-items: center; gap: 8px; color: var(--text-1); font-size: 12px; cursor: pointer; }
+.check input { width: 15px; height: 15px; }
+.check.toggle { position: relative; padding-left: 40px; min-height: 20px; }
+.check.toggle input[type="checkbox"] { position: absolute; opacity: 0; width: 0; height: 0; }
+.check.toggle .toggle-track {
+  display: block; position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+  width: 34px; height: 20px; border-radius: 999px; background: var(--bg-tertiary);
+  border: 0.5px solid var(--border-md); transition: background .15s;
 }
-.panel.compact { max-width: 760px; }
-.panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-12);
-  margin-bottom: var(--spacing-12);
+.check.toggle .toggle-track::after {
+  content: ""; position: absolute; top: 1px; left: 1px; width: 16px; height: 16px;
+  background: var(--text-3); border-radius: 50%; transition: transform .15s, background .15s;
 }
-.panel-subtitle {
-  margin: 4px 0 0;
-  color: var(--color-muted-ash);
-  font-size: var(--text-caption);
-  line-height: var(--leading-caption);
+.check.toggle input[type="checkbox"]:checked ~ .toggle-track { background: var(--accent-subtle); border-color: rgba(94,106,210,0.3); }
+.check.toggle input[type="checkbox"]:checked ~ .toggle-track::after { transform: translateX(14px); background: var(--accent); }
+
+.table-wrapper { overflow-x: auto; min-width: 0; }
+.table { width: 100%; border-collapse: collapse; }
+.table th {
+  text-align: left; font-size: 10px; font-weight: 600; color: var(--text-3);
+  padding: 0 10px 8px; border-bottom: 0.5px solid var(--border);
+  letter-spacing: .06em; text-transform: uppercase; white-space: nowrap;
 }
-.panel-note {
-  margin: 0 0 var(--spacing-12);
-  color: var(--color-muted-ash);
-  font-size: var(--text-caption);
-  line-height: var(--leading-caption);
+.table td {
+  padding: 10px; border-bottom: 0.5px solid var(--border);
+  font-size: 12px; color: var(--text-1); vertical-align: middle;
 }
-.grid { display: grid; gap: var(--spacing-12); }
-.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.field {
-  display: grid;
-  gap: var(--spacing-8);
-  color: var(--color-muted-ash);
-  font-size: var(--text-caption);
-  line-height: var(--leading-caption);
-  font-weight: var(--font-weight-w450);
-}
-input, select {
-  width: 100%;
-  border: 1px solid rgba(247, 247, 247, .10);
-  border-radius: var(--radius-lg);
-  background: var(--color-pitch-black);
-  color: var(--color-ghost-white);
-  min-height: 38px;
-  padding: var(--spacing-8) var(--spacing-12);
-  font: inherit;
-}
-.check {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--spacing-8);
-  color: var(--color-ghost-white);
-  font-weight: var(--font-weight-w450);
-}
-.check input { width: 16px; min-height: 16px; }
-.sources { display: grid; gap: var(--spacing-8); }
-.rule-list,
-.target-list {
-  display: grid;
-  gap: var(--spacing-12);
-}
-.rule-card {
-  border: 1px solid rgba(247, 247, 247, .08);
-  border-radius: var(--radius-lg);
-  padding: var(--spacing-12);
-  background: rgba(0, 0, 0, .12);
-  display: grid;
-  gap: var(--spacing-12);
-}
-.rule-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-12);
-}
-.rule-grid {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-.identity-grid {
-  grid-template-columns: 1.2fr 1.2fr 1fr 1fr;
-}
-.rule-title {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-12);
-}
-.rule-title h3 {
-  margin: 0;
-  color: var(--color-ghost-white);
-  font-size: 15px;
-  line-height: 1.35;
-  word-break: break-word;
-}
-.rule-title p {
-  margin: 2px 0 0;
-  color: var(--color-muted-ash);
-  font-size: var(--text-caption);
-  line-height: var(--leading-caption);
-}
-.rules-layout {
-  display: grid;
-  grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
-  gap: var(--spacing-24);
-  align-items: start;
-}
-.rule-tabs {
-  display: grid;
-  gap: var(--spacing-8);
-}
-.rule-tab {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-12);
-  border: 1px solid rgba(247, 247, 247, .08);
-  border-radius: var(--radius-lg);
-  padding: var(--spacing-12);
-  background: rgba(0, 0, 0, .12);
-}
-.rule-tab:hover,
-.rule-tab.active {
-  border-color: rgba(216, 255, 242, .36);
-  background: rgba(23, 63, 56, .22);
-}
-.rule-tab strong,
-.rule-tab span {
-  display: block;
-}
-.rule-tab strong {
-  color: var(--color-ghost-white);
-  word-break: break-word;
-}
-.rule-tab span:not(.set-type) {
-  color: var(--color-muted-ash);
-  font-size: var(--text-caption);
-}
-.new-rule-box {
-  display: grid;
-  gap: var(--spacing-12);
-  margin-top: var(--spacing-24);
-  border-top: 1px solid rgba(247, 247, 247, .08);
-  padding-top: var(--spacing-12);
-}
-.rule-section-label {
-  color: var(--color-soft-stone);
-  font-size: 12px;
-  line-height: 1.4;
-  font-weight: var(--font-weight-semibold);
-  text-transform: uppercase;
-}
-.set-type {
-  flex: 0 0 auto;
-  width: 42px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--radius-lg);
-  background: #173f38;
-  color: #d8fff2;
-  font-size: 12px;
-  font-weight: var(--font-weight-semibold);
-}
-.source-row {
-  display: grid;
-  grid-template-columns: minmax(260px, 1fr) 72px 120px 140px;
-  align-items: center;
-  gap: var(--spacing-12);
-  border-top: 1px solid rgba(247, 247, 247, .06);
-  padding: var(--spacing-8) 0;
-}
-.source-row label:not(.check) {
-  color: var(--color-muted-ash);
-  font-size: var(--text-caption);
-}
-.source-name span { word-break: break-word; }
+.table tr:hover td { background: var(--bg-secondary); }
+.table tr.active td { background: var(--bg-active); }
+.cell-link { cursor: pointer; }
+.cell-link:hover { color: var(--accent); text-decoration: underline; }
+.numeric { text-align: right; font-variant-numeric: tabular-nums; }
+.text-muted { color: var(--text-2); }
+
 .badge {
-  justify-self: start;
-  border-radius: var(--radius-lg);
-  border: 1px solid rgba(247, 247, 247, .10);
-  color: var(--color-muted-ash);
-  padding: 4px var(--spacing-8);
-  font-size: var(--text-caption);
+  display: inline-flex; align-items: center;
+  font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 10px; white-space: nowrap;
 }
-.button-row,
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-8);
+.badge.badge-success { background: var(--green-subtle);  color: var(--green); }
+.badge.badge-warning { background: var(--amber-subtle);  color: var(--amber); }
+.badge.badge-danger  { background: var(--red-subtle);    color: var(--red); }
+.badge.badge-info    { background: var(--blue-subtle);   color: var(--blue); }
+.badge.badge-accent  { background: var(--accent-subtle); color: var(--accent); }
+.badge.badge-neutral { background: rgba(85,85,85,0.15);  color: var(--text-2); }
+
+.kpi-modules { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 20px; }
+.kpi-module {
+  background: var(--bg-secondary); border: 0.5px solid var(--border);
+  border-radius: var(--r-lg); padding: 14px 16px;
+  display: flex; flex-direction: column; gap: 12px;
 }
-button {
-  border: 0;
-  border-radius: var(--radius-lg);
-  background: var(--color-light-button-fill);
-  color: var(--color-deep-grey);
-  padding: var(--spacing-8) var(--spacing-12);
-  font-weight: var(--font-weight-semibold);
-  cursor: pointer;
+.kpi-module-hdr { display: flex; align-items: center; justify-content: space-between; }
+.kpi-module-name {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 11px; font-weight: 600; color: var(--text-2);
+  text-transform: uppercase; letter-spacing: .06em;
 }
-button:hover { background: var(--color-ghost-white); }
-.ghost-button {
-  background: transparent;
-  color: var(--color-muted-ash);
+.kpi-module-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.kpi-module-stats { display: flex; gap: 8px; }
+.kpi-stat { flex: 1; background: var(--bg); border-radius: 6px; padding: 10px 12px; min-width: 0; }
+.kpi-stat-val { font-size: 22px; font-weight: 500; color: var(--text-1); line-height: 1; margin-bottom: 4px; }
+.kpi-stat-lbl { font-size: 10px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.mywork { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 18px; }
+.mywork-col { background: var(--bg-1); border: 0.5px solid var(--border-md); border-radius: var(--r); padding: 14px 16px; }
+.mywork-hdr {
+  font-size: 12px; font-weight: 600; color: var(--text-2);
+  text-transform: uppercase; letter-spacing: .06em;
+  margin-bottom: 10px; display: flex; align-items: center; gap: 8px;
 }
-.ghost-button:hover {
-  background: var(--color-skeleton-glow);
-  color: var(--color-ghost-white);
+.mywork-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 20px; height: 18px; padding: 0 6px;
+  background: var(--bg-active); color: var(--text-1);
+  border-radius: 9px; font-size: 11px; font-weight: 600;
 }
-.inline-action {
-  color: var(--color-ghost-white);
-  font-size: var(--text-caption);
+.mywork-list { display: flex; flex-direction: column; gap: 3px; }
+.mywork-empty { color: var(--text-3); font-size: 12px; padding: 8px 2px; }
+.mywork-item { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: var(--r-sm); cursor: pointer; }
+.mywork-item:hover { background: var(--bg-hover); }
+.mywork-type { font-size: 11px; font-weight: 700; width: 20px; flex-shrink: 0; text-align: center; }
+.mywork-title { flex: 1; min-width: 0; font-size: 12px; color: var(--text-1); }
+@media (max-width: 900px) { .mywork { grid-template-columns: 1fr; } }
+
+@keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes modal-in {
+  from { opacity: 0; transform: translateY(-10px) scale(0.98); }
+  to   { opacity: 1; transform: translateY(0)    scale(1);    }
 }
-.metric-grid,
-.metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--spacing-8);
+.modal-overlay {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.6);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 1000; padding: 20px; backdrop-filter: blur(2px);
+  animation: overlay-in 0.15s ease;
 }
-.metric,
-.metrics div {
-  border-radius: var(--radius-lg);
-  border: 1px solid rgba(247, 247, 247, .08);
-  background: var(--color-panel-background);
-  padding: var(--spacing-12);
+.modal {
+  background: var(--bg-secondary); border: 0.5px solid var(--border-md);
+  border-radius: var(--r-lg); width: 100%; max-width: 640px; max-height: 90vh;
+  display: flex; flex-direction: column; overflow: hidden;
+  animation: modal-in 0.18s cubic-bezier(0.16, 1, 0.3, 1);
 }
-.metric strong,
-.metrics strong {
-  display: block;
-  color: var(--color-ghost-white);
-  font-size: 28px;
-  line-height: 1.2;
-  font-weight: var(--font-weight-semibold);
+.modal-sm { max-width: 420px; }
+.modal-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 20px; border-bottom: 0.5px solid var(--border); flex-shrink: 0;
 }
-.metric span,
-.metrics span {
-  color: var(--color-muted-ash);
-  font-size: var(--text-caption);
+.modal-title { font-size: 14px; font-weight: 500; color: var(--text-1); }
+.modal-close {
+  background: none; border: none; color: var(--text-2); font-size: 16px; cursor: pointer;
+  padding: 2px 4px; border-radius: var(--r-sm); line-height: 1;
 }
-.summary-list {
-  display: grid;
-  border-top: 1px solid rgba(247, 247, 247, .06);
+.modal-close:hover { color: var(--text-1); background: var(--bg-hover); }
+.modal-body { padding: 16px 20px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 12px; }
+.modal-body p { font-size: 12px; color: var(--text-2); }
+.modal-footer {
+  padding: 12px 20px; border-top: 0.5px solid var(--border);
+  display: flex; justify-content: flex-end; gap: 8px; flex-shrink: 0;
 }
-.summary-list div {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--spacing-12);
-  padding: var(--spacing-8) 0;
-  border-bottom: 1px solid rgba(247, 247, 247, .06);
+.detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.detail-row { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.detail-label { font-size: 10px; color: var(--text-3); text-transform: uppercase; letter-spacing: .05em; font-weight: 500; }
+.detail-value { font-size: 12px; color: var(--text-1); overflow-wrap: break-word; }
+
+.settings-panel { background: var(--bg-secondary); border: 0.5px solid var(--border); border-radius: var(--r-lg); overflow: hidden; margin-bottom: 16px; }
+.settings-panel-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 13px 16px; border-bottom: 0.5px solid var(--border);
 }
-.summary-list span { color: var(--color-muted-ash); }
-.summary-list strong { color: var(--color-ghost-white); font-weight: var(--font-weight-w450); }
-.settings-row {
-  display: flex;
-  align-items: end;
-  justify-content: space-between;
-  gap: var(--spacing-24);
-  margin-top: var(--spacing-12);
+.settings-panel-title { font-size: 13px; font-weight: 600; color: var(--text-1); }
+.settings-panel-note { font-size: 11px; color: var(--text-2); padding: 10px 16px 0; }
+.settings-list-heading {
+  padding: 12px 16px 6px; font-size: 10px; font-weight: 600; color: var(--text-3);
+  text-transform: uppercase; letter-spacing: .05em;
 }
-.mode-field { width: min(240px, 100%); }
-.reference-summary,
-.set-list {
-  display: grid;
-  gap: var(--spacing-8);
+.settings-list { list-style: none; }
+.settings-list li {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  padding: 11px 16px; border-bottom: 0.5px solid var(--border); font-size: 12px; color: var(--text-1);
 }
-.reference-tile,
-.set-card {
-  display: grid;
-  gap: var(--spacing-12);
-  border: 1px solid rgba(247, 247, 247, .08);
-  border-radius: var(--radius-lg);
-  padding: var(--spacing-12);
-  background: rgba(0, 0, 0, .12);
+.settings-list li:last-child { border-bottom: none; }
+.settings-list li:hover { background: var(--bg-hover); }
+.settings-list .item-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+.kaynak-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px; }
+.kaynak-grid-item {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding: 6px 10px; border-radius: var(--r); border: 0.5px solid var(--border); background: var(--bg-secondary);
 }
-.reference-tile {
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
+.kaynak-grid-item:hover { background: var(--bg-hover); }
+.kaynak-grid-item .check.toggle { padding-left: 34px; flex-shrink: 0; }
+.kaynak-grid-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.kaynak-grid-item .badge { flex-shrink: 0; }
+
+.empty-state { text-align: center; padding: 48px 20px; color: var(--text-3); font-size: 12px; }
+
+details.disclosure { margin-top: 4px; }
+details.disclosure summary {
+  cursor: pointer; font-size: 11px; color: var(--text-2); list-style: none; user-select: none;
 }
-.reference-tile:hover,
-.set-card:hover,
-.set-card.active {
-  border-color: rgba(216, 255, 242, .36);
-  background: rgba(23, 63, 56, .22);
+details.disclosure summary::-webkit-details-marker { display: none; }
+details.disclosure summary::before { content: "▸ "; }
+details.disclosure[open] summary::before { content: "▾ "; }
+details.disclosure .disclosure-body { margin-top: 10px; display: grid; gap: 10px; }
+
+/* App-specific additions (not in the kit — built from the same tokens) */
+.target-summary-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.target-summary-card { border: 0.5px solid var(--border); border-radius: var(--r-lg); background: var(--bg-secondary); padding: 14px 16px; display: grid; gap: 10px; }
+.target-summary-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.excluded-panel { border: 0.5px solid var(--border); border-radius: var(--r); padding: 12px 16px; background: var(--bg-1); margin-top: 16px; }
+.excluded-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 0.5px solid var(--border); }
+.excluded-row:last-child { border-bottom: none; }
+.excluded-row form { margin: 0; }
+.rule-accordion { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.rule-accordion-item {
+  border: 0.5px solid var(--border); border-radius: var(--r-lg); background: var(--bg-secondary); overflow: hidden;
 }
-.reference-tile strong,
-.set-card strong {
-  display: block;
-  color: var(--color-ghost-white);
-  font-weight: var(--font-weight-semibold);
-  word-break: break-word;
+.rule-accordion-item > summary {
+  display: flex; align-items: center; gap: 12px; padding: 12px 16px;
+  cursor: pointer; list-style: none; user-select: none;
 }
-.reference-tile span,
-.reference-meta span {
-  color: var(--color-muted-ash);
-  font-size: var(--text-caption);
+.rule-accordion-item > summary::-webkit-details-marker { display: none; }
+.rule-accordion-item > summary::before {
+  content: "▸"; color: var(--text-3); font-size: 11px; flex-shrink: 0; transition: transform .15s;
 }
-.reference-meta {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: var(--spacing-8);
+.rule-accordion-item[open] > summary::before { transform: rotate(90deg); }
+.rule-accordion-item > summary:hover { background: var(--bg-hover); }
+.rule-accordion-title { font-size: 13px; color: var(--text-1); font-weight: 500; white-space: nowrap; }
+.rule-accordion-meta { font-size: 11px; color: var(--text-3); flex: 1; min-width: 0; }
+.rule-accordion-body { padding: 0 16px 16px; }
+.rule-accordion-body form.settings-panel { border: none; background: none; }
+.referans-ac-kapa {
+  background: none; border: none; padding: 0; margin: 0; cursor: pointer;
+  color: var(--accent); font: inherit; text-align: left;
 }
-.set-layout {
-  display: grid;
-  grid-template-columns: minmax(280px, 420px) minmax(0, 1fr);
-  gap: var(--spacing-24);
-  align-items: start;
+.referans-ac-kapa:hover { text-decoration: underline; }
+.referans-detay-satiri td { padding: 14px 16px; background: var(--bg-1); border-bottom: 0.5px solid var(--border); }
+.step-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; border-radius: 50%; background: var(--bg-active); color: var(--text-1);
+  font-size: 11px; font-weight: 600; flex-shrink: 0;
 }
-.set-card-main {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-12);
+.step-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.step-row.done .step-badge { background: var(--green-subtle); color: var(--green); }
+.kaynak-secici {
+  display: flex; flex-direction: column; gap: 12px;
+  max-height: 300px; overflow-y: auto; background: var(--bg-secondary);
+  border: 0.5px solid var(--border-md); border-radius: var(--r-sm); padding: 10px 12px;
 }
-.summary-list.tight div {
-  padding: 5px 0;
+.kaynak-secici-group-title {
+  font-size: 10px; color: var(--text-3); text-transform: uppercase; letter-spacing: .05em;
+  font-weight: 600; margin-bottom: 6px;
 }
-.compact-metrics {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin-bottom: var(--spacing-12);
+.kaynak-secici-group-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 6px 12px; }
+
+@media (max-width: 1000px) {
+  .app { flex-direction: column; height: auto; min-height: 100vh; }
+  .sidebar { width: 100%; flex-direction: row; flex-wrap: wrap; padding: 10px; }
+  .sidebar-logo { padding: 4px 8px; width: 100%; }
+  .sidebar-section { flex-direction: row; flex-wrap: wrap; padding: 0 4px; }
+  .sidebar-bottom { margin-top: 0; flex-direction: row; padding: 0 4px; }
+  .sidebar-divider { display: none; }
+  .page-content { padding: 16px; }
+  .form-grid, .detail-grid, .kpi-modules { grid-template-columns: 1fr; }
+  .mywork { grid-template-columns: 1fr; }
+  .target-summary-strip { grid-template-columns: 1fr; }
+  .kaynak-grid { grid-template-columns: 1fr; }
+  .filter-row { flex-direction: column; align-items: stretch; }
 }
-.inline-form {
-  margin: 0;
+"""
+
+# Ported from design-system/soc-ui.js. initTabNav/openModal/closeModal/
+# copyFromAttr are the kit's real functions (copyFromAttr's feedback text
+# translated to Turkish); everything else (fetchUrl/submitFormAjax/
+# applySocResponse/confirmDelete) is new — this is what makes tab switches
+# and form submits happen without a full-page reload, per the plan. Every
+# request sent through here carries X-SOC-Fetch: 1 so the server knows to
+# return a small {tab, message, panel_html} JSON envelope instead of a full
+# page; a plain browser navigation (no JS, or the very first load) never sets
+# that header and always gets the full page, so the app still works with JS
+# disabled.
+INTERACTIVE_JS = """
+function initTabNav(onTabChange) {
+  document.querySelectorAll(".nav-btn[data-tab]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".nav-btn[data-tab]").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+      btn.classList.add("active");
+      const panel = document.getElementById("tab-" + btn.dataset.tab);
+      if (panel) panel.classList.add("active");
+      if (typeof onTabChange === "function") onTabChange(btn.dataset.tab);
+    });
+  });
 }
-.danger-button {
-  background: rgba(203, 15, 0, .16);
-  color: #ffb6ad;
-  border: 1px solid rgba(203, 15, 0, .35);
-}
-.danger-button:hover {
-  background: rgba(203, 15, 0, .28);
-  color: #fff;
-}
-.error-text {
-  color: #ffb6ad;
-  margin: var(--spacing-8) 0;
-}
-.search-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--spacing-8);
-  align-items: end;
-  margin-bottom: var(--spacing-12);
-}
-.form-actions {
-  margin-top: var(--spacing-12);
-}
-.tables {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--spacing-24);
-  margin-top: var(--spacing-12);
-}
-table {
-  width: 100%;
-  border-collapse: collapse;
-  background: transparent;
-}
-th, td {
-  border-top: 1px solid rgba(247, 247, 247, .06);
-  padding: var(--spacing-8);
-  text-align: left;
-  vertical-align: top;
-  font-size: var(--text-caption);
-  line-height: var(--leading-caption);
-}
-th {
-  color: var(--color-muted-ash);
-  font-weight: var(--font-weight-w450);
-}
-td { color: var(--color-ghost-white); }
-@media (max-width: 980px) {
-  .app { grid-template-columns: 1fr; }
-  .sidebar {
-    min-height: auto;
-    border-right: 0;
-    border-bottom: 1px solid rgba(247, 247, 247, .08);
+
+function openModal(id, { closeOnOverlayClick = true } = {}) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.style.display = "flex";
+  if (closeOnOverlayClick && !el.dataset.overlayBound) {
+    el.addEventListener("click", e => { if (e.target === el) closeModal(id); });
+    el.dataset.overlayBound = "1";
   }
-  nav { grid-template-columns: repeat(6, minmax(120px, 1fr)); overflow-x: auto; }
-  .workspace { padding: var(--spacing-12); }
-  .topbar { align-items: start; flex-direction: column; }
-  .tables, .two, .rule-grid, .identity-grid, .metric-grid, .metrics, .set-layout, .rules-layout, .compact-metrics, .search-row { grid-template-columns: 1fr; }
-  .source-row { grid-template-columns: 1fr 72px; }
-  .settings-row { align-items: stretch; flex-direction: column; }
-  .reference-tile { grid-template-columns: 1fr; }
-  .reference-meta { justify-content: flex-start; }
 }
+function closeModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.style.display = "none";
+}
+
+function copyFromAttr(btn) {
+  const text = btn.getAttribute("data-copy") || "";
+  const done = () => {
+    const old = btn.innerHTML;
+    btn.innerHTML = "&#10003; Kopyalandı";
+    setTimeout(() => { btn.innerHTML = old; }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => _fallbackCopy(text, done));
+  } else {
+    _fallbackCopy(text, done);
+  }
+}
+function _fallbackCopy(text, done) {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    done();
+  } catch (e) { console.error("Kopyalama başarısız", e); }
+}
+
+function confirmDelete(btn) {
+  return confirm(btn.getAttribute("data-confirm") || "Emin misiniz?");
+}
+
+function updateKaynakSecici(box) {
+  const checked = Array.from(box.querySelectorAll('input[type="checkbox"]:checked'));
+  const countTarget = document.getElementById(box.dataset.countTarget);
+  if (countTarget) countTarget.value = checked.length || 1;
+  const joinTarget = box.dataset.joinTarget ? document.getElementById(box.dataset.joinTarget) : null;
+  if (joinTarget) joinTarget.value = checked.map(c => c.value).join(",");
+}
+
+function fetchUrl(url, targetSelector) {
+  fetch(url, { headers: { "X-SOC-Fetch": "1" } })
+    .then(r => r.json())
+    .then(data => applySocResponse(data, targetSelector))
+    .catch(() => { location.href = url; });
+}
+
+function submitFormAjax(form, submitter) {
+  const formData = submitter ? new FormData(form, submitter) : new FormData(form);
+  const method = (form.getAttribute("method") || "GET").toUpperCase();
+  const action = form.getAttribute("action") || location.pathname;
+  const targetSelector = form.dataset.target || null;
+  if (method === "GET") {
+    fetchUrl(action.split("?")[0] + "?" + new URLSearchParams(formData).toString(), targetSelector);
+    return;
+  }
+  fetch(action, {
+    method: method,
+    headers: { "X-SOC-Fetch": "1", "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(formData),
+  })
+    .then(r => r.json())
+    .then(data => applySocResponse(data, targetSelector))
+    .catch(() => { form.submit(); });
+}
+
+function applySocResponse(data, targetSelector) {
+  const statusEl = document.querySelector(".status-msg");
+  if (statusEl) statusEl.textContent = data.message || "";
+  // targetSelector means "this came from an inline widget (e.g. a
+  // Referans Setleri accordion row) — update just that slot, don't touch
+  // tab/nav state at all" — it's a different response shape (a bare
+  // fragment) than a normal tab's panel_html.
+  if (targetSelector) {
+    const target = document.querySelector(targetSelector);
+    if (target) target.innerHTML = data.panel_html;
+    return;
+  }
+  if (data.tab) {
+    document.querySelectorAll(".nav-btn[data-tab]").forEach(b => {
+      b.classList.toggle("active", b.dataset.tab === data.tab);
+    });
+    document.querySelectorAll(".tab-panel").forEach(p => {
+      p.classList.toggle("active", p.id === "tab-" + data.tab);
+    });
+    const titleEl = document.querySelector(".topbar-title");
+    const navBtn = document.querySelector('.nav-btn[data-tab="' + data.tab + '"] span');
+    if (titleEl && navBtn) titleEl.textContent = navBtn.textContent;
+    const panel = document.getElementById("tab-" + data.tab);
+    if (panel) panel.innerHTML = data.panel_html;
+  }
+}
+
+function toggleReferansDetay(btn) {
+  const setName = btn.dataset.set;
+  const detailRow = btn.closest("tr").nextElementSibling;
+  if (!detailRow || !detailRow.classList.contains("referans-detay-satiri")) return;
+  const isOpen = detailRow.style.display !== "none";
+  if (isOpen) {
+    detailRow.style.display = "none";
+    return;
+  }
+  detailRow.style.display = "";
+  const slot = document.getElementById(btn.dataset.slot);
+  if (!slot || slot.dataset.loaded === "1") return;
+  slot.innerHTML = '<div class="empty-state">Yükleniyor…</div>';
+  fetch("/?tab=referans-setleri&set=" + encodeURIComponent(setName) + "&fragment=1", {
+    headers: { "X-SOC-Fetch": "1" },
+  })
+    .then(r => r.json())
+    .then(data => { slot.innerHTML = data.panel_html; slot.dataset.loaded = "1"; })
+    .catch(() => { slot.innerHTML = '<div class="form-error">Yüklenemedi, tekrar dene.</div>'; });
+}
+
+function initSocApp() {
+  initTabNav(tab => fetchUrl("/?tab=" + encodeURIComponent(tab)));
+  document.body.addEventListener("submit", e => {
+    const form = e.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    e.preventDefault();
+    submitFormAjax(form, e.submitter);
+  });
+  document.body.addEventListener("click", e => {
+    const referansBtn = e.target.closest(".referans-ac-kapa");
+    if (referansBtn) { toggleReferansDetay(referansBtn); return; }
+    const link = e.target.closest("a[data-nav]");
+    if (!link) return;
+    e.preventDefault();
+    const url = new URL(link.href, location.href);
+    fetchUrl(url.pathname + url.search);
+  });
+  document.body.addEventListener("change", e => {
+    if (e.target.type !== "checkbox") return;
+    const box = e.target.closest(".kaynak-secici");
+    if (box) updateKaynakSecici(box);
+  });
+}
+document.addEventListener("DOMContentLoaded", initSocApp);
 """

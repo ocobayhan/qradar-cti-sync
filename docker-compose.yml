@@ -1,0 +1,20 @@
+services:
+  qradar-cti-sync:
+    build: .
+    image: qradar-cti-sync:latest
+    ports:
+      - "${QRADAR_CTI_SYNC_PORT:-8080}:8080"
+    environment:
+      QRADAR_CTI_SYNC_UI_USERNAME: ${QRADAR_CTI_SYNC_UI_USERNAME:?set a UI username in .env}
+      QRADAR_CTI_SYNC_UI_PASSWORD: ${QRADAR_CTI_SYNC_UI_PASSWORD:?set a UI password in .env}
+      QRADAR_CTI_SYNC_BACKUP_ENABLED: "1"
+    volumes:
+      - qradar_cti_config:/app/config
+      - qradar_cti_state:/app/state
+      - qradar_cti_backups:/app/backups
+    restart: unless-stopped
+
+volumes:
+  qradar_cti_config:
+  qradar_cti_state:
+  qradar_cti_backups:

@@ -7,7 +7,14 @@ import shutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from qradar_cti_sync.models import AppConfig, IOCRecord, PublishRule, QRadarConfig, SourceConfig
+from qradar_cti_sync.models import (
+    AppConfig,
+    CustomSourceConfig,
+    IOCRecord,
+    PublishRule,
+    QRadarConfig,
+    SourceConfig,
+)
 from qradar_cti_sync.publisher import FilePublisher
 from qradar_cti_sync.sync import aggregate_records, evaluate_publish_rule, filter_by_source_matches, run_sync_cycle
 
@@ -26,6 +33,9 @@ class FakeSourceClient:
 
     def fetch(self, source_config: SourceConfig) -> list[IOCRecord]:
         return self.records[source_config.name]
+
+    def fetch_custom(self, custom_config: CustomSourceConfig) -> list[IOCRecord]:
+        return self.records[custom_config.name]
 
 
 class FakeQRadarClient:
@@ -86,6 +96,64 @@ class SyncTests(unittest.TestCase):
         )
         self.assertEqual(list(matches), ["8.8.8.8"])
 
+    def test_evaluate_publish_rule_ignores_confidence_and_gates_on_source_count(self) -> None:
+        # Confidence is no longer a publish gate — source-count/overlap is
+        # the trust signal now. A record with confidence=0 from a source
+        # that isn't even in the rule's scope still counts as long as the
+        # in-scope sources clear min_source_matches.
+        records = [
+            IOCRecord("8.8.8.8", "ip", "a", 0, "8.8.8.8"),
+            IOCRecord("8.8.8.8", "ip", "b", 0, "8.8.8.8"),
+        ]
+        matches = evaluate_publish_rule(
+            records,
+            PublishRule(
+                name="low-confidence-still-publishes",
+                indicator_type="ip",
+                reference_set="ANY_IPS",
+                min_confidence=100,
+                min_source_matches=2,
+                source_names=["a", "b"],
+            ),
+        )
+        self.assertEqual(list(matches), ["8.8.8.8"])
+
+    def test_evaluate_publish_rule_drops_globally_excluded_values(self) -> None:
+        records = [
+            IOCRecord("8.8.8.8", "ip", "trusted", 80, "8.8.8.8"),
+            IOCRecord("1.1.1.1", "ip", "trusted", 90, "1.1.1.1"),
+        ]
+        rule = PublishRule(
+            name="trusted-only",
+            indicator_type="ip",
+            reference_set="TRUSTED_IPS",
+            min_confidence=70,
+            min_source_matches=1,
+        )
+        # 8.8.8.8 is not in this rule's own excluded_values, only in the
+        # config-wide global list — it must still be dropped, unlike a
+        # per-rule exclusion which would only affect one rule.
+        matches = evaluate_publish_rule(records, rule, global_excluded_values={"8.8.8.8"})
+        self.assertEqual(list(matches), ["1.1.1.1"])
+
+    def test_evaluate_publish_rule_drops_excluded_values(self) -> None:
+        records = [
+            IOCRecord("8.8.8.8", "ip", "trusted", 80, "8.8.8.8"),
+            IOCRecord("1.1.1.1", "ip", "trusted", 90, "1.1.1.1"),
+        ]
+        matches = evaluate_publish_rule(
+            records,
+            PublishRule(
+                name="trusted-only",
+                indicator_type="ip",
+                reference_set="TRUSTED_IPS",
+                min_confidence=70,
+                min_source_matches=1,
+                excluded_values=["8.8.8.8"],
+            ),
+        )
+        self.assertEqual(list(matches), ["1.1.1.1"])
+
     def test_run_sync_cycle_writes_to_expected_reference_sets(self) -> None:
         temp_dir = Path(__file__).resolve().parents[1] / "tests" / ".tmp_state"
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -108,6 +176,48 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(result["publishable_domain_count"], 1)
         self.assertEqual(result["published_ip_count"], 1)
         self.assertEqual(result["published_domain_count"], 1)
+
+    def test_run_sync_cycle_invokes_on_aggregated_callback(self) -> None:
+        temp_dir = Path(__file__).resolve().parents[1] / "tests" / ".tmp_state"
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            config = AppConfig(
+                qradar=QRadarConfig(base_url="https://qradar.local", api_token="secret"),
+                sources=[SourceConfig(name="source-a"), SourceConfig(name="source-b")],
+                output_dir=str(temp_dir),
+            )
+            seen = []
+            run_sync_cycle(
+                config, FakeSourceClient(), FakePublisher(), dry_run=False, on_aggregated=seen.append
+            )
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(set(seen[0]["ip"]), {"8.8.8.8"})
+        self.assertEqual(seen[0]["ip"]["8.8.8.8"].sources, {"source-a", "source-b"})
+
+    def test_run_sync_cycle_includes_custom_sources(self) -> None:
+        temp_dir = Path(__file__).resolve().parents[1] / "tests" / ".tmp_state"
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            client = FakeSourceClient()
+            client.records["custom-a"] = [IOCRecord("9.9.9.9", "ip", "custom-a", 90, "9.9.9.9")]
+            config = AppConfig(
+                qradar=QRadarConfig(base_url="https://qradar.local", api_token="secret"),
+                sources=[],
+                custom_sources=[
+                    CustomSourceConfig(name="custom-a", url="https://example.test/feed.txt", format="plain", indicator_hint="ip")
+                ],
+                output_dir=str(temp_dir),
+                min_confidence=60,
+            )
+            result = run_sync_cycle(config, client, FakePublisher(), dry_run=True)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        self.assertEqual(result["source_counts"]["custom-a"], 1)
+        self.assertEqual(result["unique_ip_count"], 1)
 
     def test_run_sync_cycle_skips_source_until_interval_elapses(self) -> None:
         temp_dir = Path(__file__).resolve().parents[1] / "tests" / ".tmp_state"
