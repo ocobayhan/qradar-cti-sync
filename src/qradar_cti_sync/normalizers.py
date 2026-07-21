@@ -11,26 +11,52 @@ DOMAIN_RE = re.compile(
 )
 
 
-def normalize_ip(value: str) -> str | None:
+def normalize_ip(value: str) -> list[str]:
     candidate = value.strip()
     if not candidate:
-        return None
+        return []
+    
+    # Strip port if present in IP (e.g., 1.2.3.4:80) - basic check
+    if ":" in candidate and "/" not in candidate and candidate.count(":") == 1:
+        candidate = candidate.split(":")[0]
+
     try:
+        if "/" in candidate:
+            net = ipaddress.ip_network(candidate, strict=False)
+            if any(
+                (
+                    net.is_private,
+                    net.is_loopback,
+                    net.is_reserved,
+                    net.is_link_local,
+                    net.is_multicast,
+                    net.is_unspecified,
+                )
+            ):
+                return []
+            
+            # Avoid expanding large blocks to prevent memory explosion and SIEM overload.
+            # Only expand /24 or smaller (max 256 IPs). Massive blocks should be handled via ALN sets or dropped.
+            if net.prefixlen < 24:
+                return []
+                
+            return [ip.compressed for ip in net.hosts()]
+            
         parsed = ipaddress.ip_address(candidate)
+        if any(
+            (
+                parsed.is_private,
+                parsed.is_loopback,
+                parsed.is_reserved,
+                parsed.is_link_local,
+                parsed.is_multicast,
+                parsed.is_unspecified,
+            )
+        ):
+            return []
+        return [parsed.compressed]
     except ValueError:
-        return None
-    if any(
-        (
-            parsed.is_private,
-            parsed.is_loopback,
-            parsed.is_reserved,
-            parsed.is_link_local,
-            parsed.is_multicast,
-            parsed.is_unspecified,
-        )
-    ):
-        return None
-    return parsed.compressed
+        return []
 
 
 def normalize_domain(value: str) -> str | None:
@@ -47,18 +73,18 @@ def normalize_domain(value: str) -> str | None:
     return candidate if DOMAIN_RE.match(candidate) else None
 
 
-def normalize_indicator(value: str, preferred_type: str | None = None) -> tuple[str, str] | None:
-    if preferred_type == "ip":
-        normalized_ip = normalize_ip(value)
-        return (normalized_ip, "ip") if normalized_ip else None
-    if preferred_type == "domain":
-        normalized_domain = normalize_domain(value)
-        return (normalized_domain, "domain") if normalized_domain else None
+def normalize_indicator(value: str, preferred_type: str | None = None) -> list[tuple[str, str]]:
+    results = []
+    
+    if preferred_type == "ip" or preferred_type is None:
+        ips = normalize_ip(value)
+        results.extend([(ip, "ip") for ip in ips])
+        if results and preferred_type == "ip":
+            return results
 
-    normalized_ip = normalize_ip(value)
-    if normalized_ip:
-        return normalized_ip, "ip"
-    normalized_domain = normalize_domain(value)
-    if normalized_domain:
-        return normalized_domain, "domain"
-    return None
+    if preferred_type == "domain" or preferred_type is None:
+        domain = normalize_domain(value)
+        if domain:
+            results.append((domain, "domain"))
+
+    return results

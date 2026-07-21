@@ -35,3 +35,15 @@
 - Added a search field for filtering visible IP/domain/source values in the selected reference set.
 - Added a web action for publishing preview results to QRadar, using each rule's configured QRadar target.
 - Changed the default feed synchronization interval for new configs to 600 seconds.
+- Added CINS Army badguys as an IP CTI source.
+- Reworked Preview into IP and Domain tabs that sort indicators by CTI source overlap and show source counts.
+- Added QRadar reference set lifecycle locking: reference set name, IOC type, TTL, and timeout type are preserved after the set is known to exist in QRadar.
+- Changed background sync/publish scheduling to be operator-enabled instead of starting writes automatically when the web UI opens.
+- Moved USOM pagination/network fetching out of the parser and into the source client collector path.
+- Added an Overview operator runbook and operational safety panel so target readiness, source selection, rule coverage, scheduler state, and locked/draft reference sets are visible at a glance.
+- Added a Preview publish scope table and a QRadar publish confirmation checkbox to reduce accidental writes.
+- Added lifecycle badges and TTL visibility to reference set cards and rule tabs.
+- Added config migration for newly introduced built-in CTI sources so older configs no longer ignore added feeds during preview.
+- Added manual IOC insertion for managed reference sets, with IP/domain normalization, duplicate handling in file mode, and QRadar API insertion in QRadar mode.
+- Expanded the reference set detail panel with lifecycle, target, TTL, and timeout metadata.
+- Reworked the web UI visual system end-to-end with a lighter workspace, darker persistent navigation, calmer typography, clearer spacing, unified forms/buttons/tables, and responsive layouts for the reference set management workflow.
