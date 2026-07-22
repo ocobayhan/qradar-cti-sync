@@ -49,15 +49,6 @@ class QRadarConfig:
 
 
 @dataclass(slots=True)
-class QRadarTargetConfig:
-    name: str
-    base_url: str
-    api_token: str
-    api_version: str = "16.0"
-    verify_tls: bool = True
-
-
-@dataclass(slots=True)
 class PublishRule:
     name: str
     indicator_type: str
@@ -80,7 +71,6 @@ class PublishRule:
 class AppConfig:
     qradar: QRadarConfig
     sources: list[SourceConfig]
-    qradar_targets: list[QRadarTargetConfig] = field(default_factory=list)
     publish_rules: list[PublishRule] = field(default_factory=list)
     custom_sources: list[CustomSourceConfig] = field(default_factory=list)
     poll_interval_seconds: int = 600
@@ -100,23 +90,20 @@ class AppConfig:
     global_excluded_values: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        if not self.qradar_targets:
-            self.qradar_targets = [
-                QRadarTargetConfig(
-                    name="primary",
-                    base_url=self.qradar.base_url,
-                    api_token=self.qradar.api_token,
-                    api_version=self.qradar.api_version,
-                    verify_tls=self.qradar.verify_tls,
-                )
-            ]
+        # QRadar targets now live in the shared instance registry
+        # (qradar_cti_sync.instance_registry.Instance), not here -- see
+        # instance_registry.migrate_legacy_targets() for the one-time move
+        # off the old qradar_targets field (removed from this dataclass).
+        # "primary" below is a plain literal default so a fresh install's
+        # default rules line up with the instance name an operator would
+        # naturally register first.
         if not self.publish_rules:
             self.publish_rules = [
                 PublishRule(
                     name="Default IP",
                     indicator_type="ip",
                     reference_set=self.qradar.ip_reference_set,
-                    target_name=self.qradar_targets[0].name,
+                    target_name="primary",
                     min_confidence=self.min_confidence,
                     min_source_matches=self.ip_min_source_matches,
                     time_to_live=self.qradar.time_to_live,
@@ -126,7 +113,7 @@ class AppConfig:
                     name="Default Domain",
                     indicator_type="domain",
                     reference_set=self.qradar.domain_reference_set,
-                    target_name=self.qradar_targets[0].name,
+                    target_name="primary",
                     min_confidence=self.min_confidence,
                     min_source_matches=self.domain_min_source_matches,
                     time_to_live=self.qradar.time_to_live,
@@ -142,7 +129,6 @@ class AppConfig:
         return {
             "qradar": asdict(self.qradar),
             "sources": [asdict(item) for item in self.sources],
-            "qradar_targets": [asdict(item) for item in self.qradar_targets],
             "publish_rules": [asdict(item) for item in self.publish_rules],
             "custom_sources": [asdict(item) for item in self.custom_sources],
             "poll_interval_seconds": self.poll_interval_seconds,
@@ -161,18 +147,6 @@ class AppConfig:
     def from_dict(cls, payload: dict[str, Any]) -> "AppConfig":
         qradar = QRadarConfig(**payload["qradar"])
         sources = [SourceConfig(**item) for item in payload["sources"]]
-        qradar_targets = [
-            QRadarTargetConfig(**item)
-            for item in payload.get("qradar_targets", [])
-        ] or [
-            QRadarTargetConfig(
-                name="primary",
-                base_url=qradar.base_url,
-                api_token=qradar.api_token,
-                api_version=qradar.api_version,
-                verify_tls=qradar.verify_tls,
-            )
-        ]
         publish_rules = [
             PublishRule(**item)
             for item in payload.get("publish_rules", [])
@@ -202,7 +176,6 @@ class AppConfig:
         return cls(
             qradar=qradar,
             sources=sources,
-            qradar_targets=qradar_targets,
             publish_rules=publish_rules,
             custom_sources=custom_sources,
             poll_interval_seconds=payload.get("poll_interval_seconds", 600),

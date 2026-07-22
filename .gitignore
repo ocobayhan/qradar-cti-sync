@@ -8,7 +8,9 @@ config/*.json
 !config/local_file_test.json
 state/
 backups/
+cre_data/
 tests/.tmp_state/
+tests/.tmp_cre_*/
 .tmp/
 .env
 design-system/

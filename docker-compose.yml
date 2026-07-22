@@ -3,11 +3,27 @@ services:
     build: .
     image: qradar-cti-sync:latest
     ports:
+      # Only the main UI port is host-exposed now -- /cre/* is reached
+      # through it (see WebHandler._proxy_to_cre), so publishing 8081 to
+      # the host would only widen the attack surface for no benefit. The
+      # comparator still listens on 8081 inside the container; the proxy
+      # reaches it over the container's own loopback interface.
       - "${QRADAR_CTI_SYNC_PORT:-8080}:8080"
     environment:
       QRADAR_CTI_SYNC_UI_USERNAME: ${QRADAR_CTI_SYNC_UI_USERNAME:?set a UI username in .env}
       QRADAR_CTI_SYNC_UI_PASSWORD: ${QRADAR_CTI_SYNC_UI_PASSWORD:?set a UI password in .env}
       QRADAR_CTI_SYNC_BACKUP_ENABLED: "1"
+      QRADAR_CTI_SYNC_CRE_ENABLED: "1"
+      QRADAR_CTI_SYNC_CRE_PORT: "8081"
+      # Shared QRadar-instance registry + CRE snapshot DB -- lives inside
+      # the already-persisted state/ volume by default (no dedicated
+      # cre_data volume needed anymore); uncomment to relocate it.
+      # QRADAR_CTI_SYNC_DB_PATH: /app/state/qradar_cti_sync.db
+      # Per-instance QRadar API tokens are added as instances are
+      # registered (via the Gelişmiş tab or `qradar-cti-sync cre
+      # add-instance --token-env ...`) -- illustrative example, not
+      # enumerable ahead of time:
+      # QRADAR_TOKEN_LAB1: ${QRADAR_TOKEN_LAB1:-}
     volumes:
       - qradar_cti_config:/app/config
       - qradar_cti_state:/app/state

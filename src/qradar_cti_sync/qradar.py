@@ -121,3 +121,14 @@ class QRadarClient:
             raise RuntimeError(
                 f"Failed to delete value from reference set {reference_set_name}: HTTP {status_code} {body}"
             )
+
+    def delete_reference_set(self, reference_set_name: str) -> None:
+        # Whole-set deletion -- distinct from delete_value above (one
+        # value). Irreversible on the QRadar side (the set definition and
+        # every value in it are gone, not just unmanaged by this app), so
+        # callers must gate this behind an explicit confirmation.
+        status_code, body = self._request(
+            "DELETE", f"/api/reference_data/sets/{quote(reference_set_name, safe='')}"
+        )
+        if status_code >= 400 and status_code != 404:
+            raise RuntimeError(f"Failed to delete reference set {reference_set_name}: HTTP {status_code} {body}")

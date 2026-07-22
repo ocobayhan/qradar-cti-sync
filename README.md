@@ -23,7 +23,7 @@ QRadar CTI Sync is a Python application for managing CTI-owned QRadar reference 
 - Automatic reference set creation for IP and domain sets
 - Optional local file output for testing without QRadar
 - Operator-enabled scheduler with dry-run support; opening the web UI does not start QRadar writes by itself
-- Username + password admin login, append-only audit log of every login and config/publish action
+- Username + password admin login (set via environment variables, or directly from the Gelişmiş tab), append-only audit log of every login and config/publish action
 - Docker deployment with daily, auto-pruned config backups
 
 ## Quick Start
@@ -31,6 +31,7 @@ QRadar CTI Sync is a Python application for managing CTI-owned QRadar reference 
 ```bash
 python -m venv .venv
 .venv\Scripts\activate
+pip install -e .
 python -m qradar_cti_sync init
 python -m qradar_cti_sync web --config config\qradar_cti_sync.json
 python -m qradar_cti_sync run --config config\qradar_cti_sync.json --once
@@ -47,9 +48,36 @@ cp .env.example .env   # fill in a real UI username/password
 docker compose up -d --build
 ```
 
-Open `http://localhost:8080` (or `$QRADAR_CTI_SYNC_PORT` if you changed it in `.env`). Config, state, and daily config backups persist in three Docker named volumes (`qradar_cti_config`, `qradar_cti_state`, `qradar_cti_backups`) — they survive `docker compose down` and routine `docker system prune` as long as you don't pass `-v`/`--volumes`. There's no config file baked into the image; configure QRadar targets and rules through the web UI on first run (Gelişmiş > QRadar hedefleri), the same as a local install.
+Open `http://localhost:8080` (or `$QRADAR_CTI_SYNC_PORT` if you changed it in `.env`). Config, state (including the shared QRadar instance registry and CRE comparator database, both under `state/`), and daily config backups persist in three Docker named volumes (`qradar_cti_config`, `qradar_cti_state`, `qradar_cti_backups`) — they survive `docker compose down` and routine `docker system prune` as long as you don't pass `-v`/`--volumes`. There's no config file baked into the image; register QRadar instances and rules through the web UI on first run (Gelişmiş > QRadar hedefleri), the same as a local install.
 
 Config backups run once a day inside the container (`QRADAR_CTI_SYNC_BACKUP_ENABLED=1`, set by default in `docker-compose.yml`), keeping the newest 30 timestamped copies under `/app/backups`. Backups are off by default outside Docker (a plain local `qradar-cti-sync web` run won't create a `backups/` folder unless you set the env var yourself).
+
+## Admin login
+
+`QRADAR_CTI_SYNC_UI_USERNAME`/`QRADAR_CTI_SYNC_UI_PASSWORD` (env vars) always take priority when set — this is what `docker-compose.yml` forces via `.env`. Running locally without them set leaves the app open (no login page) until you set one directly from the web UI: **Gelişmiş > Yönetici girişi**, no restart needed. The env var path is never editable from that screen — once it's set, the environment is the source of truth and the UI panel just tells you so. The UI-set credential is stored hashed (PBKDF2-HMAC-SHA256, salted) in the same local database as the QRadar instance registry, never in plaintext.
+
+## QRadar instances
+
+Every QRadar console the app knows about — used for both CTI-sync publishing and the CRE comparator below — lives in one shared, DB-backed registry (not the config JSON file). Register one from the Gelişmiş tab, or via CLI:
+
+```bash
+qradar-cti-sync cre add-instance --name lab1 --base-url https://qradar-lab.local --token-env QRADAR_TOKEN_LAB1
+qradar-cti-sync cre list-instances
+```
+
+The API token itself is never stored in config or the database — `--token-env` names an environment variable resolved at connection time (`QRADAR_TOKEN_LAB1` in the example above; pick any name, then set it in your shell or `.env`). Upgrading from a version that stored QRadar targets in the config file's `qradar_targets` field? Run `qradar-cti-sync migrate-targets` once — it moves them into the registry and prints the environment variable name to set for each target's token (never the token value itself); safe to run again, a second run is a no-op.
+
+## CRE Rule Comparator
+
+A separate, opt-in subsystem for collecting CRE (Custom Rules Engine) rules, building blocks, and reference sets from multiple QRadar instances (laying the groundwork for cross-instance rule comparison in a later phase) and for browsing/managing reference sets across every registered instance today, not just the ones a CTI-sync rule happens to publish to (Gelişmiş sekmesindeki "Tüm Referans Setleri" — from the web UI, or the shared `QRadarClient` under the hood). Requires the optional `cre` extra: `pip install "qradar-cti-sync[cre]"` (already included in the Docker image); the reference-set management screen itself only needs the base install's `QRadarClient`, but the comparator's collector/API still need `fastapi`/`uvicorn`.
+
+Code-wise it's a genuinely separate FastAPI application with its own SQLite tables, running in its own thread alongside the main web UI in the same process — but from the browser it's one app: reached at `/cre` behind the main port (reverse-proxied, see `WebHandler._proxy_to_cre` in `web.py`), same login/session as the rest of the UI. Set `QRADAR_CTI_SYNC_CRE_ENABLED=1` to have it start at all (`GET /health` today; off by default outside Docker, same opt-in convention as `QRADAR_CTI_SYNC_BACKUP_ENABLED`) — the comparator's own port (`QRADAR_CTI_SYNC_CRE_PORT`, default 8081) is never exposed to the host, only reachable through the proxy.
+
+```bash
+qradar-cti-sync cre collect                # one-shot rule/building-block/refset collection pass against all enabled instances
+```
+
+Rule/building-block collection is deliberately read-only: it collects and stores, with content-hash-gated change detection, but does not diff and never writes anything back to QRadar. Reference-set management (the "Tüm Referans Setleri" tab) is not read-only — it can create sets, add/delete values, and delete whole sets, same as the rule-scoped Referans Setleri tab already could for CTI-sync's own managed sets.
 
 ## Built-in Sources
 

@@ -1,0 +1,16 @@
+{
+  "id": 100001,
+  "name": "Excessive Firewall Denies From Single Source",
+  "type": "EVENT",
+  "enabled": true,
+  "owner": "admin",
+  "origin": "SYSTEM",
+  "base_capacity": 120,
+  "base_host_id": 1,
+  "average_capacity": 118,
+  "capacity_timestamp": 1753000000000,
+  "identifier": "8f14e45f-ceea-467e-bd76-9b1804bc4fd2",
+  "linked_rule_identifier": null,
+  "creation_date": 1700000000000,
+  "modification_date": 1750000000000
+}

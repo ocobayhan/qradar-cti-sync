@@ -116,15 +116,6 @@
       "interval_seconds": 3600
     }
   ],
-  "qradar_targets": [
-    {
-      "name": "primary",
-      "base_url": "https://qradar-not-used.local",
-      "api_token": "NOT_USED_IN_FILE_MODE",
-      "api_version": "16.0",
-      "verify_tls": true
-    }
-  ],
   "publish_rules": [
     {
       "name": "All selected IPs",

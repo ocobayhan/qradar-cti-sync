@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from qradar_cti_sync.models import AggregatedIOC, AppConfig, QRadarTargetConfig
+from sqlalchemy.orm import Session
+
+from qradar_cti_sync import instance_registry
+from qradar_cti_sync.models import AggregatedIOC, AppConfig
 from qradar_cti_sync.qradar import QRadarClient
 
 
@@ -89,31 +92,45 @@ class QRadarPublisher(Publisher):
 
 
 class MultiQRadarPublisher(Publisher):
-    def __init__(self, clients: dict[str, QRadarClient]) -> None:
+    def __init__(
+        self,
+        clients: dict[str, QRadarClient],
+        missing_token_instances: dict[str, str] | None = None,
+    ) -> None:
         self.clients = clients
+        # instance_name -> api_token_env_var, for instances registered in
+        # instance_registry but whose token env var isn't set. Distinct from
+        # "not in self.clients because the name doesn't exist at all" --
+        # publish_rules() skips a rule targeting one of these (an
+        # operational gap, expected to be fixed and retried) instead of
+        # raising, but still raises for a genuinely unknown target_name
+        # (config drift), matching this class's existing behavior.
+        self.missing_token_instances = missing_token_instances or {}
+        # (rule_name, target_name) pairs skipped on the most recent
+        # publish_rules() call because of a missing token -- read by the
+        # caller afterward to surface a clear message, not just a log line.
+        self.skipped_rules: list[tuple[str, str]] = []
 
     @classmethod
-    def from_config(cls, config: AppConfig) -> "MultiQRadarPublisher":
-        clients = {}
-        targets = config.qradar_targets or [
-            QRadarTargetConfig(
-                name="primary",
-                base_url=config.qradar.base_url,
-                api_token=config.qradar.api_token,
-                api_version=config.qradar.api_version,
-                verify_tls=config.qradar.verify_tls,
+    def from_registry(cls, session: Session) -> "MultiQRadarPublisher":
+        clients: dict[str, QRadarClient] = {}
+        missing_token_instances: dict[str, str] = {}
+        for instance in instance_registry.list_instances(session, enabled_only=True):
+            token = instance_registry.resolve_token(instance)
+            if not token:
+                missing_token_instances[instance.name] = instance.api_token_env_var
+                continue
+            clients[instance.name] = QRadarClient(
+                base_url=instance.base_url,
+                api_token=token,
+                api_version=instance.api_version,
+                verify_tls=instance.verify_tls,
             )
-        ]
-        for target in targets:
-            clients[target.name] = QRadarClient(
-                base_url=target.base_url,
-                api_token=target.api_token,
-                api_version=target.api_version,
-                verify_tls=target.verify_tls,
-            )
-        return cls(clients)
+        return cls(clients, missing_token_instances)
 
     def publish(self, config: AppConfig, ip_values: list[str], domain_values: list[str]) -> tuple[int, int]:
+        if not self.clients:
+            raise ValueError("No QRadar instance with a resolvable API token is registered")
         return QRadarPublisher(next(iter(self.clients.values()))).publish(config, ip_values, domain_values)
 
     def publish_rules(
@@ -121,6 +138,7 @@ class MultiQRadarPublisher(Publisher):
         config: AppConfig,
         rule_matches: dict[str, dict[str, AggregatedIOC]],
     ) -> tuple[int, int]:
+        self.skipped_rules = []
         published_ip_count = 0
         published_domain_count = 0
         for rule in config.publish_rules:
@@ -128,6 +146,9 @@ class MultiQRadarPublisher(Publisher):
                 continue
             client = self.clients.get(rule.target_name)
             if client is None:
+                if rule.target_name in self.missing_token_instances:
+                    self.skipped_rules.append((rule.name, rule.target_name))
+                    continue
                 raise ValueError(f"Publish rule target not found: {rule.target_name}")
             values = sorted(rule_matches.get(rule.name, {}))
             if not values:

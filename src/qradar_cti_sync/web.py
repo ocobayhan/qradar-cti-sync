@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import hmac
 import html
 import json
 import os
 import re
-import secrets
 import shutil
 import threading
 import time
@@ -15,14 +13,31 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from qradar_cti_sync.auth import (
+    SESSION_COOKIE_NAME,
+    auth_required,
+    clear_session,
+    create_session,
+    session_is_valid,
+    session_username,
+    ui_password,
+    verify_credentials,
+)
 from qradar_cti_sync.config import load_config, save_config
+from qradar_cti_sync.credentials import get_stored_credential, set_stored_credential, verify_stored_credential
+from qradar_cti_sync.cre_compare.collector import InstanceCollectionResult, collect_all
+from qradar_cti_sync.cre_compare.comparison import RuleComparisonRow, build_comparison_rows, latest_rule_snapshots
+from qradar_cti_sync.cre_compare.models import RuleSnapshot
+from qradar_cti_sync.cre_compare.usecasemanager_client import UseCaseManagerClient
+from qradar_cti_sync.db import default_session_factory
+from qradar_cti_sync.instance_registry import Instance, resolve_token
+from qradar_cti_sync.instance_registry import list_instances as _db_list_instances
 from qradar_cti_sync.models import (
     AggregatedIOC,
     AppConfig,
     CustomSourceConfig,
     PublishRule,
     QRadarConfig,
-    QRadarTargetConfig,
     SourceConfig,
 )
 from qradar_cti_sync.publisher import FilePublisher, MultiQRadarPublisher
@@ -37,60 +52,61 @@ from qradar_cti_sync.sync import aggregate_records, evaluate_publish_rules, load
 # can otherwise interleave and silently drop one side's changes.
 _CONFIG_LOCK = threading.Lock()
 
-# Optional single-operator login gate. Disabled (today's behavior, no prompt)
-# unless QRADAR_CTI_SYNC_UI_PASSWORD is set in the environment the `web`
-# command runs under — this holds write access to real QRadar credentials, so
-# once more than one QRadar target is in play it's worth turning on. Sessions
-# are an in-memory token set: simplest correct option for a single local
-# process, and a server restart naturally invalidates every open session.
-_SESSION_COOKIE_NAME = "qcs_session"
-_SESSION_TTL_SECONDS = 12 * 3600
-_SESSION_LOCK = threading.Lock()
-# token -> (username, expiry_epoch)
-_ACTIVE_SESSIONS: dict[str, tuple[str, float]] = {}
+# Guards the CRE "Şimdi Topla" trigger -- a plain non-blocking acquire, not a
+# separate flag+lock pair (that shape has a check-then-set race between two
+# request threads). Rejects a second concurrent collection run outright
+# instead of letting two collect_all() passes stack up against the same
+# QRadar Consoles.
+_CRE_COLLECT_LOCK = threading.Lock()
 
 
-def _ui_password() -> str:
-    return os.environ.get("QRADAR_CTI_SYNC_UI_PASSWORD", "")
+def _list_instances() -> list[Instance]:
+    """Short-lived session, fetch-and-close. Called from render/action
+    functions in place of the old config.qradar_targets read -- SQLite
+    reads are fast and the instance count is always small (a handful of
+    QRadar consoles), so a session per call is not a meaningful cost, and
+    it avoids threading a new parameter through this file's entire
+    config-render call chain."""
+    with default_session_factory()() as session:
+        return _db_list_instances(session)
 
 
-def _ui_username() -> str:
-    return os.environ.get("QRADAR_CTI_SYNC_UI_USERNAME", "admin")
+def _default_target_name() -> str:
+    instances = _list_instances()
+    return instances[0].name if instances else "primary"
 
 
-def _create_session(username: str) -> str:
-    token = secrets.token_urlsafe(32)
-    with _SESSION_LOCK:
-        _ACTIVE_SESSIONS[token] = (username, time.time() + _SESSION_TTL_SECONDS)
-    return token
+def collect_now_cre() -> str:
+    """Synchronous "Şimdi Topla" trigger for the Kural Karşılaştırma tab --
+    same *pattern* as CTI-sync's own "Tara" button, but run directly against
+    internal QRadar Consoles rather than public CTI feeds, so a rejected
+    concurrent submission (see _CRE_COLLECT_LOCK) matters more here."""
+    if not _CRE_COLLECT_LOCK.acquire(blocking=False):
+        return "Toplama zaten sürüyor, lütfen bekleyin"
+    try:
+        results = collect_all(default_session_factory())
+    finally:
+        _CRE_COLLECT_LOCK.release()
+    return _summarize_cre_collect_results(results)
 
 
-def _session_is_valid(token: str | None) -> bool:
-    if not token:
-        return False
-    with _SESSION_LOCK:
-        entry = _ACTIVE_SESSIONS.get(token)
-        if entry is None:
-            return False
-        if entry[1] < time.time():
-            del _ACTIVE_SESSIONS[token]
-            return False
-        return True
-
-
-def _session_username(token: str | None) -> str | None:
-    if not token:
-        return None
-    with _SESSION_LOCK:
-        entry = _ACTIVE_SESSIONS.get(token)
-        return entry[0] if entry else None
-
-
-def _clear_session(token: str | None) -> None:
-    if not token:
-        return
-    with _SESSION_LOCK:
-        _ACTIVE_SESSIONS.pop(token, None)
+def _summarize_cre_collect_results(results: list[InstanceCollectionResult]) -> str:
+    if not results:
+        return "Etkin QRadar hedefi yok"
+    parts = []
+    for result in results:
+        if result.error:
+            parts.append(f"{result.instance_name}: hata ({result.error})")
+            continue
+        changed = result.rules.changed + result.building_blocks.changed + result.reference_sets.changed
+        section_errors = [
+            e for e in (result.rules.error, result.building_blocks.error, result.reference_sets.error) if e
+        ]
+        if section_errors:
+            parts.append(f"{result.instance_name}: {changed} değişiklik, {len(section_errors)} bölüm hatası")
+        else:
+            parts.append(f"{result.instance_name}: {changed} değişiklik")
+    return "Toplama tamamlandı — " + "; ".join(parts)
 
 
 @dataclass(slots=True)
@@ -132,13 +148,6 @@ def default_config() -> AppConfig:
     return AppConfig(
         qradar=QRadarConfig(base_url="https://qradar.example.local", api_token="REPLACE_ME"),
         sources=sources,
-        qradar_targets=[
-            QRadarTargetConfig(
-                name="primary",
-                base_url="https://qradar.example.local",
-                api_token="REPLACE_ME",
-            )
-        ],
         publish_rules=[
             PublishRule(
                 name="High confidence IP",
@@ -483,18 +492,27 @@ def load_reference_set_content(config: AppConfig, rule: PublishRule | None) -> R
         rows = [ReferenceSetRow(value=value, source="local file") for value in sections.get(rule.reference_set, [])]
         return ReferenceSetContent(rule=rule, rows=rows, total_count=len(rows), source=config.file_output_path)
 
-    target = next((item for item in config.qradar_targets if item.name == rule.target_name), None)
-    if target is None:
-        return ReferenceSetContent(rule=rule, rows=[], total_count=0, source="qradar", error="QRadar target not found")
+    instance = next((item for item in _list_instances() if item.name == rule.target_name), None)
+    if instance is None:
+        return ReferenceSetContent(rule=rule, rows=[], total_count=0, source="qradar", error="QRadar hedefi bulunamadı")
+    token = resolve_token(instance)
+    if token is None:
+        return ReferenceSetContent(
+            rule=rule,
+            rows=[],
+            total_count=0,
+            source=instance.name,
+            error=f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}",
+        )
     try:
         payload = QRadarClient(
-            base_url=target.base_url,
-            api_token=target.api_token,
-            api_version=target.api_version,
-            verify_tls=target.verify_tls,
+            base_url=instance.base_url,
+            api_token=token,
+            api_version=instance.api_version,
+            verify_tls=instance.verify_tls,
         ).get_reference_set(rule.reference_set)
     except Exception as exc:
-        return ReferenceSetContent(rule=rule, rows=[], total_count=0, source=target.name, error=str(exc))
+        return ReferenceSetContent(rule=rule, rows=[], total_count=0, source=instance.name, error=str(exc))
     rows = [
         ReferenceSetRow(
             value=str(item.get("value", "")),
@@ -509,7 +527,7 @@ def load_reference_set_content(config: AppConfig, rule: PublishRule | None) -> R
         rule=rule,
         rows=rows,
         total_count=int(payload.get("number_of_elements", len(rows)) or 0),
-        source=target.name,
+        source=instance.name,
         error="Reference set does not exist yet" if payload.get("missing") else "",
     )
 
@@ -521,14 +539,17 @@ def delete_reference_value(config: AppConfig, rule: PublishRule, value: str) -> 
             return f"{value} silindi ({rule.reference_set})"
         return f"{value} bu listede bulunamadı ({rule.reference_set})"
 
-    target = next((item for item in config.qradar_targets if item.name == rule.target_name), None)
-    if target is None:
+    instance = next((item for item in _list_instances() if item.name == rule.target_name), None)
+    if instance is None:
         raise ValueError(f"QRadar hedefi bulunamadı: {rule.target_name}")
+    token = resolve_token(instance)
+    if token is None:
+        raise ValueError(f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}")
     QRadarClient(
-        base_url=target.base_url,
-        api_token=target.api_token,
-        api_version=target.api_version,
-        verify_tls=target.verify_tls,
+        base_url=instance.base_url,
+        api_token=token,
+        api_version=instance.api_version,
+        verify_tls=instance.verify_tls,
     ).delete_value(rule.reference_set, value)
     return f"{value} QRadar'dan silindi ({rule.reference_set})"
 
@@ -542,17 +563,70 @@ def add_reference_values(config: AppConfig, rule: PublishRule, raw_values: str) 
         suffix = f"; {len(rejected)} geçersiz değer atlandı" if rejected else ""
         return f"{added} değer eklendi ({rule.reference_set}){suffix}"
 
-    target = next((item for item in config.qradar_targets if item.name == rule.target_name), None)
-    if target is None:
+    instance = next((item for item in _list_instances() if item.name == rule.target_name), None)
+    if instance is None:
         raise ValueError(f"QRadar hedefi bulunamadı: {rule.target_name}")
+    token = resolve_token(instance)
+    if token is None:
+        raise ValueError(f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}")
     added = QRadarClient(
-        base_url=target.base_url,
-        api_token=target.api_token,
-        api_version=target.api_version,
-        verify_tls=target.verify_tls,
+        base_url=instance.base_url,
+        api_token=token,
+        api_version=instance.api_version,
+        verify_tls=instance.verify_tls,
     ).add_values(rule.reference_set, values, "qradar-cti-sync-manual")
     suffix = f"; {len(rejected)} geçersiz değer atlandı" if rejected else ""
     return f"{added} değer QRadar'a eklendi ({rule.reference_set}){suffix}"
+
+
+# The four functions below back the "Tüm Referans Setleri" tab -- genuinely
+# instance-scoped (any set on the instance, not just ones a PublishRule
+# manages), so unlike the three functions above they take an Instance
+# directly rather than deriving one from a rule's target_name. Each raises
+# on failure (mirrors add/delete_reference_value above) -- the caller in
+# handle_post_action catches it, same pattern as everywhere else reference
+# sets are mutated.
+def _instance_qradar_client(instance: Instance) -> QRadarClient:
+    token = resolve_token(instance)
+    if token is None:
+        raise ValueError(f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}")
+    return QRadarClient(
+        base_url=instance.base_url,
+        api_token=token,
+        api_version=instance.api_version,
+        verify_tls=instance.verify_tls,
+    )
+
+
+def create_instance_reference_set(instance: Instance, name: str, element_type: str, ttl: str | None) -> str:
+    if not name:
+        return "Referans seti adı gerekli"
+    _instance_qradar_client(instance).ensure_reference_set(name, element_type=element_type, time_to_live=ttl)
+    return f"{name} oluşturuldu"
+
+
+def add_instance_reference_values(instance: Instance, set_name: str, raw_values: str) -> str:
+    # Not type-scoped like the rule-driven add_reference_values above (no
+    # PublishRule.indicator_type here) -- try IP first, then domain, so a
+    # domain-only paste still works rather than being rejected outright.
+    values, rejected = normalize_manual_reference_values(raw_values, "ip")
+    if not values:
+        values, rejected = normalize_manual_reference_values(raw_values, "domain")
+    if not values:
+        return "Geçerli bir değer girilmedi"
+    added = _instance_qradar_client(instance).add_values(set_name, values, "qradar-cti-sync-manual")
+    suffix = f"; {len(rejected)} geçersiz değer atlandı" if rejected else ""
+    return f"{added} değer eklendi ({set_name}){suffix}"
+
+
+def delete_instance_reference_value(instance: Instance, set_name: str, value: str) -> str:
+    _instance_qradar_client(instance).delete_value(set_name, value)
+    return f"{value} silindi ({set_name})"
+
+
+def delete_instance_reference_set(instance: Instance, set_name: str) -> str:
+    _instance_qradar_client(instance).delete_reference_set(set_name)
+    return f"{set_name} silindi"
 
 
 def normalize_manual_reference_values(raw_values: str, indicator_type: str) -> tuple[list[str], list[str]]:
@@ -688,35 +762,26 @@ def config_from_form(form: dict[str, list[str]], current: AppConfig) -> AppConfi
                 )
             )
 
-    qradar_targets = current.qradar_targets
-    if "targets_present" in form:
-        qradar_targets = targets_from_form(form, current)
-
     publish_rules = current.publish_rules
 
     custom_sources = current.custom_sources
 
-    primary_target = qradar_targets[0] if qradar_targets else QRadarTargetConfig(
-        name="primary",
-        base_url=current.qradar.base_url,
-        api_token=current.qradar.api_token,
-        api_version=current.qradar.api_version,
-        verify_tls=current.qradar.verify_tls,
-    )
-
     return AppConfig(
+        # base_url/api_token/api_version/verify_tls here are vestigial --
+        # QRadar connection info now lives entirely in the shared instance
+        # registry (see instance_registry.Instance). Preserved as-is rather
+        # than reset, since nothing in the UI edits them anymore.
         qradar=QRadarConfig(
-            base_url=primary_target.base_url.rstrip("/"),
-            api_token=primary_target.api_token,
-            api_version=primary_target.api_version,
-            verify_tls=primary_target.verify_tls,
+            base_url=current.qradar.base_url,
+            api_token=current.qradar.api_token,
+            api_version=current.qradar.api_version,
+            verify_tls=current.qradar.verify_tls,
             ip_reference_set=_str_value(form, "ip_reference_set", current.qradar.ip_reference_set),
             domain_reference_set=_str_value(form, "domain_reference_set", current.qradar.domain_reference_set),
             time_to_live=_str_value(form, "time_to_live", current.qradar.time_to_live),
             timeout_type=current.qradar.timeout_type,
         ),
         sources=sources,
-        qradar_targets=qradar_targets,
         publish_rules=publish_rules,
         custom_sources=custom_sources,
         poll_interval_seconds=_int_value(form, "poll_interval_seconds", current.poll_interval_seconds),
@@ -740,36 +805,49 @@ def config_from_form(form: dict[str, list[str]], current: AppConfig) -> AppConfi
     )
 
 
-def targets_from_form(form: dict[str, list[str]], current: AppConfig) -> list[QRadarTargetConfig]:
-    targets: list[QRadarTargetConfig] = []
-    for index in range(_int_value(form, "target_count", len(current.qradar_targets))):
-        name = _str_value(form, f"target_name_{index}", "").strip()
-        base_url = _str_value(form, f"target_base_url_{index}", "").strip().rstrip("/")
-        api_token = _str_value(form, f"target_api_token_{index}", "").strip()
-        if not api_token and index < len(current.qradar_targets):
-            # The token field is rendered blank for display (see password_field) —
-            # an empty submission means "keep the existing token", not "clear it".
-            api_token = current.qradar_targets[index].api_token
-        if not name or not base_url:
-            continue
-        targets.append(
-            QRadarTargetConfig(
+def save_instances_from_form(form: dict[str, list[str]]) -> None:
+    """Writes the Gelişmiş tab's QRadar-instance panel directly to the
+    shared instance registry (DB), replacing the old targets_from_form,
+    which built a list embedded in AppConfig -- instances aren't part of
+    AppConfig anymore. Preserves the exact same UX convention as before:
+    blanking a row's name+URL removes that instance on save; "+ Hedef
+    ekle" appends one placeholder draft row."""
+    from qradar_cti_sync.instance_registry import add_or_update_instance, delete_instance
+
+    with default_session_factory()() as session:
+        existing_names = {item.name for item in _db_list_instances(session)}
+        submitted_names: set[str] = set()
+        count = _int_value(form, "target_count", 0)
+        for index in range(count):
+            name = _str_value(form, f"target_name_{index}", "").strip()
+            base_url = _str_value(form, f"target_base_url_{index}", "").strip().rstrip("/")
+            if not name or not base_url:
+                continue
+            token_env = _str_value(form, f"target_token_env_{index}", "").strip()
+            add_or_update_instance(
+                session,
                 name=name,
                 base_url=base_url,
-                api_token=api_token,
+                api_token_env_var=token_env or f"QRADAR_TOKEN_{name.upper()}",
                 api_version=_str_value(form, f"target_api_version_{index}", "16.0"),
                 verify_tls=_bool_value(form, f"target_verify_tls_{index}", True),
+                enabled=_bool_value(form, f"target_enabled_{index}", True),
             )
-        )
-    if form.get("add_target", [""])[0] == "1":
-        targets.append(
-            QRadarTargetConfig(
-                name=f"qradar-{len(targets) + 1}",
-                base_url="https://qradar.example.local",
-                api_token="REPLACE_ME",
+            submitted_names.add(name)
+
+        if form.get("add_target", [""])[0] == "1":
+            draft_name = f"qradar-{count + 1}"
+            add_or_update_instance(
+                session,
+                name=draft_name,
+                base_url="",
+                api_token_env_var=f"QRADAR_TOKEN_{draft_name.upper()}",
             )
-        )
-    return targets or current.qradar_targets
+            submitted_names.add(draft_name)
+
+        for name in existing_names - submitted_names:
+            delete_instance(session, name)
+        session.commit()
 
 
 def update_custom_source(config: AppConfig, form: dict[str, list[str]]) -> AppConfig:
@@ -852,11 +930,7 @@ def apply_rule_action(form: dict[str, list[str]], config: AppConfig) -> AppConfi
                 name=_str_value(form, "new_rule_name", reference_set).strip(),
                 indicator_type=_choice_value(form, "new_indicator_type", {"ip", "domain"}, "ip"),
                 reference_set=reference_set,
-                target_name=_str_value(
-                    form,
-                    "new_target_name",
-                    config.qradar_targets[0].name if config.qradar_targets else "primary",
-                ),
+                target_name=_str_value(form, "new_target_name", _default_target_name()),
                 enabled=True,
                 min_confidence=_int_value(form, "new_min_confidence", 80),
                 min_source_matches=_int_value(form, "new_min_source_matches", 1),
@@ -926,9 +1000,7 @@ def add_rule_from_filter(config: AppConfig, form: dict[str, list[str]]) -> tuple
         name=name,
         indicator_type=indicator_type,
         reference_set=reference_set,
-        target_name=_str_value(
-            form, "new_target_name", config.qradar_targets[0].name if config.qradar_targets else "primary"
-        ),
+        target_name=_str_value(form, "new_target_name", _default_target_name()),
         enabled=True,
         min_source_matches=_int_value(form, "filter_min_count", 1),
         source_names=[s for s in _str_value(form, "filter_sources", "").split(",") if s],
@@ -999,6 +1071,7 @@ def _bool_value(form: dict[str, list[str]], name: str, default: bool) -> bool:
 def auto_sync_loop(config_path: Path) -> None:
     import time
 
+    from qradar_cti_sync.db import default_session_factory
     from qradar_cti_sync.publisher import FilePublisher, MultiQRadarPublisher
     from qradar_cti_sync.sync import run_sync_cycle
 
@@ -1011,7 +1084,8 @@ def auto_sync_loop(config_path: Path) -> None:
             source_client = SourceClient(verify_tls=config.qradar.verify_tls)
 
             if config.publish_mode == "qradar":
-                publisher = MultiQRadarPublisher.from_config(config)
+                with default_session_factory()() as session:
+                    publisher = MultiQRadarPublisher.from_registry(session)
             else:
                 publisher = FilePublisher()
 
@@ -1051,6 +1125,10 @@ def _backups_enabled() -> bool:
     return os.environ.get("QRADAR_CTI_SYNC_BACKUP_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _cre_enabled() -> bool:
+    return os.environ.get("QRADAR_CTI_SYNC_CRE_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _backup_dir() -> Path:
     return Path(os.environ.get("QRADAR_CTI_SYNC_BACKUP_DIR", "backups"))
 
@@ -1088,11 +1166,30 @@ def config_backup_loop(config_path: Path) -> None:
 
 
 def run_web_server(config_path: Path, host: str, port: int) -> None:
+    from qradar_cti_sync.db import default_session_factory
+    from qradar_cti_sync.instance_registry import migrate_legacy_targets
+
+    with default_session_factory()() as session:
+        created = migrate_legacy_targets(session, config_path)
+    for name, env_var in created:
+        print(f"Migrated legacy QRadar target '{name}' -> instance registry. Set {env_var} with its API token.")
+
     sync_thread = threading.Thread(target=auto_sync_loop, args=(config_path,), daemon=True)
     sync_thread.start()
     if _backups_enabled():
         backup_thread = threading.Thread(target=config_backup_loop, args=(config_path,), daemon=True)
         backup_thread.start()
+    if _cre_enabled():
+        try:
+            from qradar_cti_sync.cre_compare.app import run_cre_server
+
+            cre_thread = threading.Thread(target=run_cre_server, daemon=True)
+            cre_thread.start()
+        except ImportError as exc:
+            print(
+                f"CRE comparator enabled but dependencies missing ({exc}); "
+                f"install with: pip install 'qradar-cti-sync[cre]'"
+            )
 
     class Handler(WebHandler):
         app_config_path = config_path
@@ -1128,12 +1225,24 @@ def load_last_run_state(config: AppConfig) -> dict:
     return load_state(Path(config.output_dir) / "last_run.json")
 
 
-def target_is_configured(target: QRadarTargetConfig) -> bool:
-    return bool(target.base_url) and "example" not in target.base_url and target.api_token != "REPLACE_ME"
+def target_readiness_issue(instance: Instance) -> str:
+    """Returns "" when ready to publish, otherwise a short reason code the
+    UI turns into a specific badge: "url" (still empty/a placeholder) or
+    "token" (a real base_url, but the named environment variable isn't
+    set)."""
+    if not instance.base_url or "example" in instance.base_url:
+        return "url"
+    if resolve_token(instance) is None:
+        return "token"
+    return ""
+
+
+def target_is_configured(instance: Instance) -> bool:
+    return target_readiness_issue(instance) == ""
 
 
 def ready_target_count(config: AppConfig) -> int:
-    return sum(1 for target in config.qradar_targets if target_is_configured(target))
+    return sum(1 for instance in _list_instances() if target_is_configured(instance))
 
 
 def filter_reference_rows(rows: list[ReferenceSetRow], search: str) -> list[ReferenceSetRow]:
@@ -1178,6 +1287,8 @@ TAB_TITLES = {
     "kurallar": "Kurallar",
     "yayinla": "Gözden Geçir ve Yayınla",
     "referans-setleri": "Referans Setleri",
+    "tum-referans-setleri": "Tüm Referans Setleri",
+    "kural-karsilastirma": "Kural Karşılaştırma",
     "gelismis": "Gelişmiş",
     "audit": "Audit",
 }
@@ -1233,8 +1344,7 @@ def handle_post_action(
         tab = "beslemeler"
 
     elif action == "save_targets" or "add_target" in params:
-        with _CONFIG_LOCK:
-            save_config(config, config_path)
+        save_instances_from_form(form)
         message = "QRadar hedefleri kaydedildi"
         tab = "gelismis"
 
@@ -1273,9 +1383,11 @@ def handle_post_action(
                     if not _bool_value(form, "qradar_publish_confirm", False):
                         message = "Gönderim yapılmadı. Önce kapsamı gözden geçirip onaylayın."
                     else:
-                        ip_count, domain_count = MultiQRadarPublisher.from_config(config).publish_rules(
-                            config, rule_matches
-                        )
+                        from qradar_cti_sync.db import default_session_factory
+
+                        with default_session_factory()() as session:
+                            qradar_publisher = MultiQRadarPublisher.from_registry(session)
+                        ip_count, domain_count = qradar_publisher.publish_rules(config, rule_matches)
                         published_rule_names = {
                             rule.name
                             for rule in config.publish_rules
@@ -1286,6 +1398,9 @@ def handle_post_action(
                             lambda fresh: mark_reference_sets_created(fresh, published_rule_names),
                         )
                         message = f"{ip_count} IP ve {domain_count} domain QRadar'a gönderildi"
+                        if qradar_publisher.skipped_rules:
+                            skipped_names = ", ".join(name for name, _target in qradar_publisher.skipped_rules)
+                            message += f" — atlanan kurallar (token ayarlanmadı): {skipped_names}"
                 else:
                     ip_count, domain_count = FilePublisher().publish_rules(config, rule_matches)
                     message = f"{ip_count} IP ve {domain_count} domain dosyaya yazıldı ({config.file_output_path})"
@@ -1337,6 +1452,53 @@ def handle_post_action(
         if action != "restore_excluded_value":
             tab = "referans-setleri"
 
+    elif action in {
+        "create_instance_refset",
+        "add_instance_refset_values",
+        "delete_instance_refset_value",
+        "delete_instance_refset",
+    }:
+        instance_name = params.get("instance", "")
+        set_name = params.get("set", "") or params.get("new_set_name", "")
+        instance = next((i for i in _list_instances() if i.name == instance_name), None)
+        if instance is None:
+            message = f"QRadar hedefi bulunamadı: {instance_name}"
+        else:
+            try:
+                if action == "create_instance_refset":
+                    new_name = params.get("new_set_name", "").strip()
+                    element_type = _choice_value(form, "new_set_element_type", {"IP", "ALN"}, "IP")
+                    ttl = params.get("new_set_ttl", "").strip() or None
+                    message = create_instance_reference_set(instance, new_name, element_type, ttl)
+                    if new_name and message == f"{new_name} oluşturuldu":
+                        set_name = new_name
+                elif action == "add_instance_refset_values":
+                    message = add_instance_reference_values(instance, set_name, params.get("reference_values", ""))
+                elif action == "delete_instance_refset_value":
+                    value = params.get("reference_value", "")
+                    if value:
+                        message = delete_instance_reference_value(instance, set_name, value)
+                elif action == "delete_instance_refset":
+                    message = delete_instance_reference_set(instance, set_name)
+                    set_name = ""
+            except Exception as exc:
+                message = str(exc)
+        # Mutates the same dict do_POST re-renders with afterward (not a
+        # rebind -- a new dict here wouldn't be visible to the caller).
+        # For add/delete-value the submitted set name is already right;
+        # only create (lands on the new set's detail view) and
+        # delete-whole-set (bounces back to the list) actually change it.
+        params["set"] = set_name
+        tab = "tum-referans-setleri"
+
+    elif action == "cre_collect_now":
+        message = collect_now_cre()
+        tab = "kural-karsilastirma"
+
+    elif action == "set_admin_credential":
+        message = set_admin_credential_from_form(form)
+        tab = "gelismis"
+
     else:
         with _CONFIG_LOCK:
             save_config(config, config_path)
@@ -1359,6 +1521,10 @@ def render_tab_panel(
         return render_yayinla_tab(config, params, preview)
     if tab == "referans-setleri":
         return render_referans_setleri_tab(config, params)
+    if tab == "tum-referans-setleri":
+        return render_tum_referans_setleri_tab(config, params)
+    if tab == "kural-karsilastirma":
+        return render_kural_karsilastirma_tab(config, params)
     if tab == "gelismis":
         return render_gelismis_tab(config, params)
     if tab == "audit":
@@ -1376,27 +1542,30 @@ class WebHandler(BaseHTTPRequestHandler):
         cookie_header = self.headers.get("Cookie", "")
         for part in cookie_header.split(";"):
             name, _, value = part.strip().partition("=")
-            if name == _SESSION_COOKIE_NAME:
+            if name == SESSION_COOKIE_NAME:
                 return value or None
         return None
 
     def _is_authenticated(self) -> bool:
-        if not _ui_password():
+        if not auth_required():
             return True
-        return _session_is_valid(self._session_token())
+        return session_is_valid(self._session_token())
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/logout":
-            actor = _session_username(self._session_token()) or "-"
-            _clear_session(self._session_token())
+            actor = session_username(self._session_token()) or "-"
+            clear_session(self._session_token())
             append_audit_entry(load_or_default_config(self.app_config_path), actor, "logout", "Çıkış yapıldı")
             self.send_response(302)
             self.send_header("Location", "/")
             self.send_header(
-                "Set-Cookie", f"{_SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+                "Set-Cookie", f"{SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
             )
             self.end_headers()
+            return
+        if parsed.path == "/cre" or parsed.path.startswith("/cre/"):
+            self._proxy_to_cre("GET", parsed)
             return
         if not self._is_authenticated():
             self._send_html(render_login_page())
@@ -1414,24 +1583,24 @@ class WebHandler(BaseHTTPRequestHandler):
         self._respond(config, tab, panel_html, "")
 
     def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/cre" or parsed.path.startswith("/cre/"):
+            self._proxy_to_cre("POST", parsed)
+            return
         length = int(self.headers.get("Content-Length", "0"))
         form = parse_qs(self.rfile.read(length).decode("utf-8"))
-        parsed = urlparse(self.path)
         if parsed.path == "/login":
             submitted_username = _str_value(form, "username", "")
             submitted_password = _str_value(form, "password", "")
-            expected_username = _ui_username()
-            expected_password = _ui_password()
-            username_ok = hmac.compare_digest(submitted_username, expected_username)
-            password_ok = bool(expected_password) and hmac.compare_digest(submitted_password, expected_password)
+            credentials_ok = verify_credentials(submitted_username, submitted_password)
             audit_config = load_or_default_config(self.app_config_path)
-            if username_ok and password_ok:
-                token = _create_session(submitted_username)
+            if credentials_ok:
+                token = create_session(submitted_username)
                 append_audit_entry(audit_config, submitted_username, "login", "Giriş başarılı")
                 self.send_response(302)
                 self.send_header("Location", "/")
                 self.send_header(
-                    "Set-Cookie", f"{_SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax"
+                    "Set-Cookie", f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax"
                 )
                 self.end_headers()
             else:
@@ -1450,7 +1619,7 @@ class WebHandler(BaseHTTPRequestHandler):
         # own dispatch condition so this doesn't silently go unlogged.
         action = params.get("action", "") or ("add_target" if "add_target" in params else "")
         if action:
-            actor = _session_username(self._session_token()) or "-"
+            actor = session_username(self._session_token()) or "-"
             append_audit_entry(config, actor, action, message)
         if tab not in TAB_KEYS:
             tab = "panel"
@@ -1478,6 +1647,70 @@ class WebHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
+
+    def _proxy_to_cre(self, method: str, parsed) -> None:
+        # Single address, single session: forward anything under /cre to the
+        # internal FastAPI/uvicorn comparator server (a separate process
+        # thread, listening on 127.0.0.1 only -- see run_web_server). The
+        # browser only ever talks to this port; the qcs_session cookie
+        # already on the request works for both halves of the app since
+        # it's forwarded as-is, no separate login needed.
+        if not self._is_authenticated():
+            self._send_html(render_login_page())
+            return
+
+        import http.client
+
+        from qradar_cti_sync.cre_compare.config import cre_port
+
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length else None
+
+        upstream_path = parsed.path[len("/cre"):] or "/"
+        if parsed.query:
+            upstream_path += f"?{parsed.query}"
+
+        skip_request_headers = {"host", "content-length", "connection", "accept-encoding"}
+        forward_headers = {k: v for k, v in self.headers.items() if k.lower() not in skip_request_headers}
+        if body is not None:
+            forward_headers["Content-Length"] = str(len(body))
+
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", cre_port(), timeout=30)
+            try:
+                conn.request(method, upstream_path, body=body, headers=forward_headers)
+                resp = conn.getresponse()
+                resp_body = resp.read()
+                status = resp.status
+                # Content-Length/Transfer-Encoding are recomputed below from
+                # the buffered resp_body, not forwarded as-is -- resp.read()
+                # already de-chunks a chunked upstream response into one
+                # complete buffer, so relaying a stale Transfer-Encoding:
+                # chunked header while sending a fixed-length body would
+                # break the browser's parsing. Connection is hop-by-hop,
+                # left to BaseHTTPRequestHandler's own response machinery.
+                skip_response_headers = {"content-length", "transfer-encoding", "connection"}
+                resp_headers = [(k, v) for k, v in resp.getheaders() if k.lower() not in skip_response_headers]
+            finally:
+                conn.close()
+        except OSError as exc:
+            body_bytes = (
+                "<h1>CRE Karşılaştırma bu kurulumda etkin değil</h1>"
+                f"<p>{html.escape(str(exc))}</p>"
+            ).encode("utf-8")
+            self.send_response(503)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body_bytes)))
+            self.end_headers()
+            self.wfile.write(body_bytes)
+            return
+
+        self.send_response(status)
+        for name, value in resp_headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.end_headers()
+        self.wfile.write(resp_body)
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -1528,7 +1761,16 @@ def nav_item(tab: str, active_tab: str) -> str:
 
 
 def render_page(config: AppConfig, active_tab: str, panel_html: str, message: str) -> str:
-    daily_flow = ["panel", "beslemeler", "cti-verisi", "kurallar", "yayinla", "referans-setleri"]
+    daily_flow = [
+        "panel",
+        "beslemeler",
+        "cti-verisi",
+        "kurallar",
+        "yayinla",
+        "referans-setleri",
+        "tum-referans-setleri",
+        "kural-karsilastirma",
+    ]
     nav_html = "".join(nav_item(tab, active_tab) for tab in daily_flow)
     gelismis_html = nav_item("gelismis", active_tab)
     audit_html = nav_item("audit", active_tab)
@@ -1540,7 +1782,7 @@ def render_page(config: AppConfig, active_tab: str, panel_html: str, message: st
     )
     logout_html = (
         '<button class="nav-btn" type="button" onclick="location.href=\'/logout\'"><span>Çıkış yap</span></button>'
-        if _ui_password()
+        if auth_required()
         else ""
     )
     return f"""<!doctype html>
@@ -1622,7 +1864,7 @@ def _panel_todo_items(config: AppConfig, state: dict) -> list[dict]:
                 "tab": "beslemeler",
             }
         )
-    if config.publish_mode == "qradar" and ready_target_count(config) < len(config.qradar_targets):
+    if config.publish_mode == "qradar" and ready_target_count(config) < len(_list_instances()):
         items.append(
             {
                 "badge": "badge-warning",
@@ -1652,7 +1894,7 @@ def render_panel_tab(config: AppConfig) -> str:
         todo_html = '<div class="mywork-empty">Her şey yolunda — yapılacak bir şey yok.</div>'
 
     ready_targets = ready_target_count(config)
-    total_targets = len(config.qradar_targets)
+    total_targets = len(_list_instances())
     target_dot = "var(--green)" if total_targets and ready_targets == total_targets else "var(--amber)"
 
     kpi_html = f"""
@@ -2028,7 +2270,7 @@ def render_cti_verisi_tab(config: AppConfig, params: dict[str, str]) -> str:
         note += '<div class="settings-panel-note">Kural olarak kaydetmek için Tip alanından IP ya da Domain seç — bir kural her zaman tek bir tip için geçerlidir.</div>'
 
     target_options = "".join(
-        f'<option value="{html.escape(t.name)}">{html.escape(t.name)}</option>' for t in config.qradar_targets
+        f'<option value="{html.escape(t.name)}">{html.escape(t.name)}</option>' for t in _list_instances()
     )
 
     return f"""
@@ -2271,7 +2513,7 @@ def render_kural_editoru(config: AppConfig, selected_index: int) -> str:
 
     target_options = "".join(
         f'<option value="{html.escape(t.name)}" {"selected" if t.name == rule.target_name else ""}>{html.escape(t.name)}</option>'
-        for t in config.qradar_targets
+        for t in _list_instances()
     )
     kaynak_secici = render_kaynak_secici(
         config,
@@ -2363,7 +2605,7 @@ def render_kural_editoru(config: AppConfig, selected_index: int) -> str:
 
 def render_yeni_kural_formu(config: AppConfig) -> str:
     target_options = "".join(
-        f'<option value="{html.escape(t.name)}">{html.escape(t.name)}</option>' for t in config.qradar_targets
+        f'<option value="{html.escape(t.name)}">{html.escape(t.name)}</option>' for t in _list_instances()
     )
     return f"""
     <div class="settings-panel" style="margin-top:12px">
@@ -2617,7 +2859,7 @@ def render_referans_setleri_liste(config: AppConfig, params: dict[str, str]) -> 
     target_strip = render_hedef_ozet_seridi(config, rules, rule_counts)
     target_options = "".join(
         f'<option value="{html.escape(t.name)}" {"selected" if t.name == list_target else ""}>{html.escape(t.name)}</option>'
-        for t in config.qradar_targets
+        for t in _list_instances()
     )
 
     rows = "".join(render_referans_seti_satiri(rule, rule_counts) for rule in filtered)
@@ -2679,25 +2921,27 @@ def render_referans_setleri_liste(config: AppConfig, params: dict[str, str]) -> 
 def render_hedef_ozet_seridi(
     config: AppConfig, rules: list[PublishRule], rule_counts: dict[str, int]
 ) -> str:
-    if not config.qradar_targets:
+    instances = _list_instances()
+    if not instances:
         return '<div class="empty-state">Henüz QRadar hedefi eklenmedi. Gelişmiş sekmesinden ekleyebilirsin.</div>'
-    cards = "".join(render_hedef_ozet_karti(target, rules, rule_counts) for target in config.qradar_targets)
+    cards = "".join(render_hedef_ozet_karti(target, rules, rule_counts) for target in instances)
     return f'<div class="target-summary-strip">{cards}</div>'
 
 
 def render_hedef_ozet_karti(
-    target: QRadarTargetConfig, rules: list[PublishRule], rule_counts: dict[str, int]
+    target: Instance, rules: list[PublishRule], rule_counts: dict[str, int]
 ) -> str:
     target_rules = [rule for rule in rules if rule.target_name == target.name]
     locked = sum(1 for rule in target_rules if rule.reference_set_created)
     draft = len(target_rules) - locked
     total_values = sum(rule_counts.get(rule.name, 0) for rule in target_rules)
-    ready = target_is_configured(target)
-    status_badge = (
-        '<span class="badge badge-success">Hazır</span>'
-        if ready
-        else '<span class="badge badge-warning">Ayarlanmadı</span>'
-    )
+    issue = target_readiness_issue(target)
+    if not issue:
+        status_badge = '<span class="badge badge-success">Hazır</span>'
+    elif issue == "token":
+        status_badge = '<span class="badge badge-warning">Token ayarlanmadı</span>'
+    else:
+        status_badge = '<span class="badge badge-warning">Ayarlanmadı</span>'
     return f"""
     <div class="target-summary-card">
       <div class="target-summary-head">
@@ -2875,20 +3119,456 @@ def render_referans_deger_satiri(rule: PublishRule, row: ReferenceSetRow, is_fra
     </tr>"""
 
 
-def render_gelismis_tab(config: AppConfig, params: dict[str, str]) -> str:
-    auth_enabled = bool(_ui_password())
-    auth_note = (
-        "Giriş şifresi aktif (QRADAR_CTI_SYNC_UI_PASSWORD tanımlı)."
-        if auth_enabled
-        else "Giriş şifresi tanımlanmadı — bu ekrana ağdaki herkes erişebilir. "
-        "Ortam değişkeni olarak QRADAR_CTI_SYNC_UI_PASSWORD tanımlayarak bir şifre ekleyebilirsin."
-    )
-    auth_badge = (
-        '<span class="badge badge-success">Aktif</span>'
-        if auth_enabled
-        else '<span class="badge badge-warning">Kapalı</span>'
+def _fetch_instance_reference_sets(instance: Instance) -> tuple[list[dict], str]:
+    """Live "which sets exist on this instance" listing -- reuses
+    QRadarAnalyticsClient.list_reference_sets() (already built, CRE Phase
+    1) since it already hits /api/reference_data/sets with definitional
+    fields only, exactly what this list view needs. Deliberately not the
+    cached ReferenceSetRegistry table -- this tab is meant to show
+    everything on the instance right now, not just what a prior `cre
+    collect` run happened to see."""
+    token = resolve_token(instance)
+    if token is None:
+        return [], f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}"
+    from qradar_cti_sync.cre_compare.qradar_analytics_client import QRadarAnalyticsClient
+
+    try:
+        client = QRadarAnalyticsClient(
+            base_url=instance.base_url,
+            api_token=token,
+            api_version=instance.api_version,
+            verify_tls=instance.verify_tls,
+        )
+        return client.list_reference_sets(), ""
+    except Exception as exc:
+        return [], str(exc)
+
+
+def render_tum_referans_setleri_tab(config: AppConfig, params: dict[str, str]) -> str:
+    instance_name = params.get("instance", "")
+    set_name = params.get("set", "")
+    if instance_name and set_name:
+        if params.get("fragment") == "1":
+            return render_instance_referans_seti_detay_govde(instance_name, set_name, params, is_fragment=True)
+        return render_instance_referans_seti_detay(instance_name, set_name, params)
+    return render_tum_referans_setleri_liste(params)
+
+
+def render_tum_referans_setleri_liste(params: dict[str, str]) -> str:
+    instances = _list_instances()
+    if not instances:
+        return """
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Tüm Referans Setleri</h1>
+        <p class="page-subtitle">Seçtiğin QRadar hedefindeki tüm referans setlerini gör ve yönet — bu uygulamanın kendi kurallarıyla sınırlı değil.</p>
+      </div>
+    </div>
+    <div class="empty-state">Henüz QRadar hedefi eklenmedi. Gelişmiş sekmesinden ekleyebilirsin.</div>"""
+
+    selected_name = params.get("instance", "") or instances[0].name
+    selected_instance = next((i for i in instances if i.name == selected_name), None)
+    instance_options = "".join(
+        f'<option value="{html.escape(i.name)}" {"selected" if i.name == selected_name else ""}>{html.escape(i.name)}</option>'
+        for i in instances
     )
 
+    error_html = ""
+    rows_html = ""
+    if selected_instance is not None:
+        sets, error = _fetch_instance_reference_sets(selected_instance)
+        if error:
+            error_html = f'<div class="form-error">Referans setleri alınamadı: {html.escape(error)}</div>'
+        rows_html = "".join(render_instance_referans_seti_satiri(selected_name, raw) for raw in sets)
+        if not rows_html and not error:
+            rows_html = '<tr><td colspan="4" class="text-muted">Bu hedefte referans seti yok.</td></tr>'
+
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Tüm Referans Setleri</h1>
+        <p class="page-subtitle">Seçtiğin QRadar hedefindeki tüm referans setlerini gör ve yönet — bu uygulamanın kendi kurallarıyla sınırlı değil.</p>
+      </div>
+    </div>
+
+    <form method="get" class="filter-row">
+      <input type="hidden" name="tab" value="tum-referans-setleri">
+      <div class="form-group" style="min-width:220px">
+        <label class="form-label">QRadar hedefi</label>
+        <select class="form-input" name="instance" onchange="this.form.submit()">
+          {instance_options}
+        </select>
+      </div>
+    </form>
+
+    {error_html}
+
+    <div class="table-wrapper">
+      <table class="table">
+        <thead><tr><th>Referans seti</th><th>Tip</th><th class="numeric">Değer sayısı</th><th>TTL</th></tr></thead>
+        <tbody>{rows_html}</tbody>
+      </table>
+    </div>
+
+    {render_yeni_instance_referans_seti_formu(selected_name)}
+    """
+
+
+def render_instance_referans_seti_satiri(instance_name: str, raw_set: dict) -> str:
+    name = str(raw_set.get("name", ""))
+    element_type = str(raw_set.get("element_type", "") or "-")
+    count = int(raw_set.get("number_of_elements", 0) or 0)
+    ttl = str(raw_set.get("time_to_live", "") or "-")
+    slot_id = f"tum-referans-detay-{_dom_safe_id(instance_name)}-{_dom_safe_id(name)}"
+    return f"""
+    <tr class="referans-satiri">
+      <td>
+        <button type="button" class="referans-ac-kapa" data-set="{html.escape(name)}" data-slot="{slot_id}"
+          data-tab="tum-referans-setleri" data-instance="{html.escape(instance_name)}">
+          {html.escape(name)}
+        </button>
+      </td>
+      <td>{html.escape(element_type)}</td>
+      <td class="numeric">{count:,}</td>
+      <td>{html.escape(ttl)}</td>
+    </tr>
+    <tr class="referans-detay-satiri" style="display:none">
+      <td colspan="4"><div id="{slot_id}" class="referans-detay-slot"></div></td>
+    </tr>"""
+
+
+def render_yeni_instance_referans_seti_formu(instance_name: str) -> str:
+    return f"""
+    <div class="settings-panel" style="margin-top:12px">
+      <div class="settings-panel-header"><span class="settings-panel-title">Yeni referans seti oluştur</span></div>
+      <form method="post" style="padding:14px; display:flex; gap:8px; align-items:end; flex-wrap:wrap">
+        <input type="hidden" name="tab" value="tum-referans-setleri">
+        <input type="hidden" name="instance" value="{html.escape(instance_name)}">
+        <div class="form-group">
+          <label class="form-label">Ad</label>
+          <input class="form-input" type="text" name="new_set_name" placeholder="ör. MANUAL_BLOCKLIST">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Tip</label>
+          <select class="form-input" name="new_set_element_type">
+            <option value="IP">IP</option>
+            <option value="ALN">Alfanümerik (domain vb.)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">TTL</label>
+          <input class="form-input" type="text" name="new_set_ttl" placeholder="ör. 7 days">
+        </div>
+        <button type="submit" name="action" value="create_instance_refset" class="btn btn-primary">Oluştur</button>
+      </form>
+    </div>"""
+
+
+def render_instance_referans_seti_detay(instance_name: str, set_name: str, params: dict[str, str]) -> str:
+    body = render_instance_referans_seti_detay_govde(instance_name, set_name, params, is_fragment=False)
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">{html.escape(set_name)}</h1>
+        <p class="page-subtitle">{html.escape(instance_name)}</p>
+      </div>
+      <a class="btn btn-secondary" href="/?tab=tum-referans-setleri&instance={html.escape(instance_name)}" data-nav>Geri</a>
+    </div>
+    {body}"""
+
+
+def render_instance_referans_seti_detay_govde(
+    instance_name: str, set_name: str, params: dict[str, str], is_fragment: bool
+) -> str:
+    instances = _list_instances()
+    instance = next((i for i in instances if i.name == instance_name), None)
+    slot_id = f"tum-referans-detay-{_dom_safe_id(instance_name)}-{_dom_safe_id(set_name)}"
+    target_attr = f' data-target="#{slot_id}"' if is_fragment else ""
+    fragment_field = '<input type="hidden" name="fragment" value="1">' if is_fragment else ""
+    hidden_fields = (
+        f'<input type="hidden" name="tab" value="tum-referans-setleri">'
+        f'<input type="hidden" name="instance" value="{html.escape(instance_name)}">'
+        f'<input type="hidden" name="set" value="{html.escape(set_name)}">'
+        f"{fragment_field}"
+    )
+
+    if instance is None:
+        return f'<div class="form-error">QRadar hedefi bulunamadı: {html.escape(instance_name)}</div>'
+    try:
+        client = _instance_qradar_client(instance)
+        payload = client.get_reference_set(set_name)
+        error = "Referans seti henüz oluşturulmadı" if payload.get("missing") else ""
+    except Exception as exc:
+        payload = {"data": [], "number_of_elements": 0}
+        error = str(exc)
+
+    error_html = f'<div class="form-error">{html.escape(error)}</div>' if error else ""
+    rows = payload.get("data", [])
+    value_rows = "".join(
+        render_instance_referans_deger_satiri(instance_name, set_name, row, is_fragment) for row in rows[:500]
+    )
+    if not value_rows:
+        value_rows = '<tr><td colspan="3" class="text-muted">Değer yok.</td></tr>'
+    note = ""
+    if len(rows) > 500:
+        note = f'<div class="settings-panel-note">İlk 500 değer gösteriliyor, toplam {len(rows)}.</div>'
+
+    return f"""
+    {error_html}
+    <div class="kpi-modules">
+      <div class="kpi-module">
+        <div class="kpi-module-hdr"><div class="kpi-module-name">Toplam değer</div></div>
+        <div class="kpi-module-stats"><div class="kpi-stat"><div class="kpi-stat-val">{int(payload.get("number_of_elements", 0) or 0):,}</div></div></div>
+      </div>
+    </div>
+
+    <div class="settings-panel">
+      <div style="padding:16px; display:flex; flex-direction:column; gap:12px">
+        <form method="post"{target_attr} style="display:flex; gap:8px; align-items:end; flex-wrap:wrap">
+          {hidden_fields}
+          <div class="form-group" style="flex:1; min-width:220px">
+            <label class="form-label">Elle değer ekle (satır satır veya virgülle)</label>
+            <textarea class="form-input form-textarea" name="reference_values" rows="2" placeholder="ör. 1.2.3.4, evil.example.com"></textarea>
+          </div>
+          <button type="submit" name="action" value="add_instance_refset_values" class="btn btn-primary">Ekle</button>
+        </form>
+        <form method="post"{target_attr} style="margin:0">
+          {hidden_fields}
+          <button type="submit" name="action" value="delete_instance_refset" class="btn btn-danger"
+            data-confirm="{html.escape(set_name)} referans seti QRadar'dan tamamen silinsin mi? Bu geri alınamaz -- setin tanımı ve içindeki tüm değerler kaybolur."
+            onclick="return confirmDelete(this)">Referans setini sil</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="table-wrapper">
+      <table class="table">
+        <thead><tr><th>Değer</th><th>Kaynak</th><th></th></tr></thead>
+        <tbody>{value_rows}</tbody>
+      </table>
+    </div>
+    {note}
+    """
+
+
+def render_instance_referans_deger_satiri(
+    instance_name: str, set_name: str, row: dict, is_fragment: bool = False
+) -> str:
+    value = str(row.get("value", ""))
+    source = str(row.get("source", ""))
+    slot_id = f"tum-referans-detay-{_dom_safe_id(instance_name)}-{_dom_safe_id(set_name)}"
+    target_attr = f' data-target="#{slot_id}"' if is_fragment else ""
+    fragment_field = '<input type="hidden" name="fragment" value="1">' if is_fragment else ""
+    return f"""
+    <tr>
+      <td>{html.escape(value)}
+        <button type="button" class="btn-copy-inline" data-copy="{html.escape(value)}" onclick="return copyFromAttr(this)">Kopyala</button>
+      </td>
+      <td class="text-muted">{html.escape(source)}</td>
+      <td>
+        <form method="post"{target_attr} style="margin:0">
+          <input type="hidden" name="tab" value="tum-referans-setleri">
+          <input type="hidden" name="instance" value="{html.escape(instance_name)}">
+          <input type="hidden" name="set" value="{html.escape(set_name)}">
+          {fragment_field}
+          <input type="hidden" name="reference_value" value="{html.escape(value)}">
+          <button type="submit" name="action" value="delete_instance_refset_value" class="btn-ghost-sm"
+            data-confirm="{html.escape(value)} değeri silinsin mi?"
+            onclick="return confirmDelete(this)">Sil</button>
+        </form>
+      </td>
+    </tr>"""
+
+
+# Kural Karşılaştırma -- cross-instance CRE rule comparison. The data layer
+# (RuleSnapshot, collect_instance/collect_all) was built in an earlier pass
+# and is read-only: nothing here writes back to QRadar. Two known,
+# deliberately surfaced-not-hidden limitations (see comparison.py's own
+# docstring for the full reasoning): identifier-based grouping is confirmed
+# stable only for shipped/SYSTEM content, and there is no rule-deletion
+# detection anywhere in the collector, so a rule removed from QRadar keeps
+# showing here until the next collection happens to notice it changed --
+# which per-instance "last collected" timestamps (below) make visible
+# rather than silently assumed-fresh.
+def render_kural_karsilastirma_tab(config: AppConfig, params: dict[str, str]) -> str:
+    if params.get("fragment") == "1" and params.get("mitre_instance") and params.get("mitre_rule_id"):
+        return render_mitre_slot(params["mitre_instance"], params["mitre_rule_id"])
+    return render_kural_karsilastirma_liste(params)
+
+
+def render_kural_karsilastirma_liste(params: dict[str, str]) -> str:
+    instances = _list_instances()
+    if not instances:
+        return """
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Kural Karşılaştırma</h1>
+        <p class="page-subtitle">QRadar hedefleri arasında CRE kurallarını karşılaştır. Kural mantığının kendisi QRadar API'sinde hiçbir yerde yer almaz -- bu görünüm ad, durum, köken ve varsa MITRE eşlemesi gibi meta verilerle sınırlıdır.</p>
+      </div>
+    </div>
+    <div class="empty-state">Henüz QRadar hedefi eklenmedi. Gelişmiş sekmesinden ekleyebilirsin.</div>"""
+
+    search = params.get("q", "").strip()
+    with default_session_factory()() as session:
+        snapshots = latest_rule_snapshots(session)
+    rows = build_comparison_rows(snapshots, instances)
+    if search:
+        needle = search.lower()
+        rows = [row for row in rows if needle in row.display_name.lower()]
+
+    return f"""
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Kural Karşılaştırma</h1>
+        <p class="page-subtitle">QRadar hedefleri arasında CRE kurallarını karşılaştır. Kural mantığının kendisi QRadar API'sinde hiçbir yerde yer almaz -- bu görünüm ad, durum, köken ve varsa MITRE eşlemesi gibi meta verilerle sınırlıdır.</p>
+        <p class="page-subtitle">Eşleştirme, QRadar'ın kural kimliğine (identifier) göre yapılır -- fabrika/SYSTEM kurallar için güvenilir, elle kopyalanmış kullanıcı kuralları için doğrulanmamış. Silinen bir kural, bir sonraki toplamaya kadar burada görünmeye devam edebilir; bu yüzden her hedefin son toplama zamanı aşağıda ayrıca gösterilir.</p>
+      </div>
+    </div>
+
+    {render_cre_instance_durum_seridi(instances)}
+    {render_cre_simdi_topla_formu()}
+
+    <form method="get" class="filter-row">
+      <input type="hidden" name="tab" value="kural-karsilastirma">
+      <div class="form-group" style="flex:1; min-width:220px">
+        <label class="form-label">Kural adında ara</label>
+        <input class="form-input" type="text" name="q" value="{html.escape(search)}" placeholder="ör. Excessive Failed Logins">
+      </div>
+      <button type="submit" class="btn btn-secondary">Ara</button>
+    </form>
+
+    {render_kural_karsilastirma_tablosu(instances, rows)}
+    """
+
+
+def render_cre_instance_durum_seridi(instances: list[Instance]) -> str:
+    cards = "".join(render_cre_instance_durum_karti(instance) for instance in instances)
+    return f'<div class="kpi-modules">{cards}</div>'
+
+
+def render_cre_instance_durum_karti(instance: Instance) -> str:
+    if not instance.enabled:
+        badge = '<span class="badge badge-neutral">Devre dışı</span>'
+    elif instance.last_collected_at is None:
+        badge = '<span class="badge badge-warning">Hiç toplanmadı</span>'
+    elif instance.last_error:
+        badge = f'<span class="badge badge-danger" title="{html.escape(instance.last_error)}">Hata</span>'
+    else:
+        badge = '<span class="badge badge-success">Güncel</span>'
+    last_epoch = instance.last_collected_at.timestamp() if instance.last_collected_at else None
+    return f"""
+    <div class="kpi-module">
+      <div class="kpi-module-hdr"><div class="kpi-module-name">{html.escape(instance.name)}</div>{badge}</div>
+      <div class="kpi-module-stats">
+        <div class="kpi-stat"><div class="kpi-stat-val" style="font-size:14px">{html.escape(relative_time_label(last_epoch))}</div><div class="kpi-stat-lbl">son toplama</div></div>
+      </div>
+    </div>"""
+
+
+def render_cre_simdi_topla_formu() -> str:
+    return """
+    <div class="settings-panel">
+      <div style="padding:14px 16px; display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+        <form method="post" style="margin:0">
+          <input type="hidden" name="tab" value="kural-karsilastirma">
+          <button type="submit" name="action" value="cre_collect_now" class="btn btn-primary"
+            data-disable-on-submit="1" data-busy-label="Toplanıyor…">Şimdi Topla</button>
+        </form>
+        <span style="font-size:12px; color:var(--text-2)">Etkin her QRadar hedefinden kuralları, yapı taşlarını ve referans setlerini şimdi çek (hedef sayısına göre sürebilir). Zaten sürüyorsa yeni bir istek reddedilir.</span>
+      </div>
+    </div>"""
+
+
+def render_kural_karsilastirma_tablosu(instances: list[Instance], rows: list[RuleComparisonRow]) -> str:
+    header_cells = "".join(render_kk_instance_basligi(instance) for instance in instances)
+    if not rows:
+        body_html = f'<tr><td colspan="{len(instances) + 1}" class="text-muted">Kayıt yok. Henüz toplama yapılmamış olabilir -- yukarıdaki "Şimdi Topla" ile başlat.</td></tr>'
+    else:
+        body_html = "".join(render_kk_satiri(row, instances) for row in rows)
+    return f"""
+    <div class="table-wrapper">
+      <table class="table">
+        <thead><tr><th class="sticky-col">Kural</th>{header_cells}</tr></thead>
+        <tbody>{body_html}</tbody>
+      </table>
+    </div>
+    <p class="settings-panel-note">Bu görünüm tek haneli sayıda QRadar hedefi için tasarlandı. Hedef sayısı büyürse yatay kaydırma yerine bir hedef seçici eklenecek (Tüm Referans Setleri sekmesindeki gibi).</p>"""
+
+
+def render_kk_instance_basligi(instance: Instance) -> str:
+    note = ""
+    if not instance.enabled:
+        note = '<div style="font-size:9px; font-weight:400; text-transform:none; color:var(--text-3)">devre dışı</div>'
+    elif instance.last_collected_at is None:
+        note = '<div style="font-size:9px; font-weight:400; text-transform:none; color:var(--text-3)">hiç toplanmadı</div>'
+    return f"<th>{html.escape(instance.name)}{note}</th>"
+
+
+def render_kk_satiri(row: RuleComparisonRow, instances: list[Instance]) -> str:
+    cells = "".join(render_kk_hucresi(instance.name, row.by_instance.get(instance.name)) for instance in instances)
+    identifier_note = ""
+    if not row.group_key.startswith("__no_identifier__:"):
+        identifier_note = f'<div class="text-muted" style="font-size:10px">{html.escape(row.group_key)}</div>'
+    return f"""
+    <tr>
+      <td class="sticky-col">{html.escape(row.display_name)}{identifier_note}</td>
+      {cells}
+    </tr>"""
+
+
+def render_kk_hucresi(instance_name: str, snapshot: RuleSnapshot | None) -> str:
+    if snapshot is None:
+        return '<td class="text-muted">—</td>'
+    enabled_badge = (
+        '<span class="badge badge-success">Aktif</span>'
+        if snapshot.enabled
+        else '<span class="badge badge-neutral">Pasif</span>'
+    )
+    origin_note = (
+        f'<div class="text-muted" style="font-size:10px">{html.escape(snapshot.origin)}</div>'
+        if snapshot.origin
+        else ""
+    )
+    slot_id = f"mitre-{_dom_safe_id(instance_name)}-{_dom_safe_id(snapshot.rule_id)}"
+    return f"""
+    <td>
+      <div>{html.escape(snapshot.rule_name or "(adsız)")}</div>
+      <div style="display:flex; gap:6px; align-items:center; margin-top:4px">
+        {enabled_badge}<span class="text-muted" style="font-size:10px">#{html.escape(snapshot.rule_id)}</span>
+      </div>
+      {origin_note}
+      <button type="button" class="btn-ghost-sm mitre-toggle" style="margin-top:4px"
+        data-instance="{html.escape(instance_name)}" data-rule-id="{html.escape(snapshot.rule_id)}" data-slot="{slot_id}">MITRE</button>
+      <span id="{slot_id}" class="mitre-slot"></span>
+    </td>"""
+
+
+def render_mitre_slot(instance_name: str, rule_id: str) -> str:
+    """Lazy, on-demand MITRE lookup for exactly ONE rule -- never fetched
+    during the main table render (see the module note above
+    UseCaseManagerClient for why: hundreds of rules times several
+    instances would mean hundreds-to-thousands of live synchronous HTTP
+    calls to render one page). Mirrors the X-SOC-Fetch/fragment=1 pattern
+    already proven for Tüm Referans Setleri's accordion rows."""
+    instance = next((i for i in _list_instances() if i.name == instance_name), None)
+    if instance is None:
+        return '<span class="text-muted">—</span>'
+    token = resolve_token(instance)
+    if token is None:
+        return '<span class="text-muted">—</span>'
+    client = UseCaseManagerClient(
+        base_url=instance.base_url,
+        api_token=token,
+        api_version=instance.api_version,
+        verify_tls=instance.verify_tls,
+    )
+    mapping = client.get_rule_mapping(rule_id)
+    if mapping is None:
+        return '<span class="text-muted">Eşleme yok</span>'
+    return '<span class="badge badge-accent">MITRE eşlemesi var</span>'
+
+
+def render_gelismis_tab(config: AppConfig, params: dict[str, str]) -> str:
     return f"""
     <div class="page-header">
       <div>
@@ -2900,15 +3580,94 @@ def render_gelismis_tab(config: AppConfig, params: dict[str, str]) -> str:
     {render_qradar_hedefleri_paneli(config)}
     {render_zamanlayici_paneli(config)}
     {render_dislama_listesi_paneli(config)}
+    {render_admin_giris_paneli()}
+    """
 
+
+def render_admin_giris_paneli() -> str:
+    # Env var always wins when set (docker-compose.yml forces it via
+    # ${VAR:?...}) -- deliberately not editable from here, so there's never
+    # a question of which of two sources is authoritative. Only when it's
+    # absent does the DB-stored credential (credentials.py) become both
+    # authoritative AND editable from this panel.
+    if ui_password():
+        return f"""
+        <div class="settings-panel">
+          <div class="settings-panel-header">
+            <span class="settings-panel-title">Yönetici girişi</span>
+            <span class="badge badge-success">Aktif (ortam değişkeni)</span>
+          </div>
+          <p class="settings-panel-note">Kullanıcı adı ve şifre QRADAR_CTI_SYNC_UI_USERNAME / QRADAR_CTI_SYNC_UI_PASSWORD ortam değişkenleriyle ayarlanmış. Ortam değişkeni tanımlıyken bu ekrandan değiştirilemez — güncellemek için sunucunun çalıştığı ortamda değişkeni değiştirip yeniden başlatman gerekir.</p>
+        </div>"""
+
+    with default_session_factory()() as session:
+        stored = get_stored_credential(session)
+
+    if stored is None:
+        badge = '<span class="badge badge-warning">Kapalı — bu ekrana ağdaki herkes erişebilir</span>'
+        note = "Henüz bir yönetici hesabı yok. Aşağıdan bir kullanıcı adı ve şifre belirleyerek girişi etkinleştirebilirsin."
+        current_password_field = ""
+        default_username = "admin"
+    else:
+        badge = '<span class="badge badge-success">Aktif</span>'
+        note = f"Mevcut kullanıcı adı: {html.escape(stored.username)}. Değiştirmek için mevcut şifreni de gireceksin."
+        current_password_field = """
+        <div class="form-group">
+          <label class="form-label">Mevcut şifre</label>
+          <input class="form-input" type="password" name="current_admin_password" autocomplete="current-password">
+        </div>"""
+        default_username = stored.username
+
+    return f"""
     <div class="settings-panel">
       <div class="settings-panel-header">
-        <span class="settings-panel-title">Oturum güvenliği</span>
-        {auth_badge}
+        <span class="settings-panel-title">Yönetici girişi</span>
+        {badge}
       </div>
-      <p class="settings-panel-note">{auth_note}</p>
-    </div>
-    """
+      <p class="settings-panel-note">{note}</p>
+      <form method="post" style="padding:0 16px 16px; display:flex; flex-direction:column; gap:14px; max-width:360px">
+        <input type="hidden" name="tab" value="gelismis">
+        {current_password_field}
+        <div class="form-group">
+          <label class="form-label">Kullanıcı adı</label>
+          <input class="form-input" type="text" name="new_admin_username" value="{html.escape(default_username)}" autocomplete="username">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Yeni şifre</label>
+          <input class="form-input" type="password" name="new_admin_password" autocomplete="new-password">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Yeni şifre (tekrar)</label>
+          <input class="form-input" type="password" name="new_admin_password_confirm" autocomplete="new-password">
+        </div>
+        <button type="submit" name="action" value="set_admin_credential" class="btn btn-primary" style="align-self:start">Kaydet</button>
+      </form>
+    </div>"""
+
+
+def set_admin_credential_from_form(form: dict[str, list[str]]) -> str:
+    if ui_password():
+        return "Yönetici girişi ortam değişkeniyle kontrol ediliyor, buradan değiştirilemez"
+
+    new_username = _str_value(form, "new_admin_username", "").strip()
+    new_password = _str_value(form, "new_admin_password", "")
+    confirm_password = _str_value(form, "new_admin_password_confirm", "")
+    current_password = _str_value(form, "current_admin_password", "")
+
+    if not new_username or not new_password:
+        return "Kullanıcı adı ve şifre boş olamaz"
+    if new_password != confirm_password:
+        return "Yeni şifreler eşleşmiyor"
+    if len(new_password) < 8:
+        return "Şifre en az 8 karakter olmalı"
+
+    with default_session_factory()() as session:
+        existing = get_stored_credential(session)
+        if existing is not None and not verify_stored_credential(session, existing.username, current_password):
+            return "Mevcut şifre yanlış"
+        set_stored_credential(session, new_username, new_password)
+
+    return "Yönetici girişi güncellendi"
 
 
 def render_dislama_listesi_paneli(config: AppConfig) -> str:
@@ -3031,10 +3790,9 @@ def render_audit_tab(config: AppConfig, params: dict[str, str]) -> str:
 
 
 def render_qradar_hedefleri_paneli(config: AppConfig) -> str:
-    target_count = len(config.qradar_targets)
-    rows = "".join(
-        render_hedef_satiri(target, index) for index, target in enumerate(config.qradar_targets)
-    )
+    instances = _list_instances()
+    target_count = len(instances)
+    rows = "".join(render_hedef_satiri(target, index) for index, target in enumerate(instances))
     if not rows:
         rows = '<div class="empty-state">Henüz QRadar hedefi eklenmedi.</div>'
 
@@ -3043,7 +3801,7 @@ def render_qradar_hedefleri_paneli(config: AppConfig) -> str:
       <div class="settings-panel-header">
         <span class="settings-panel-title">QRadar hedefleri ({target_count})</span>
       </div>
-      <p class="settings-panel-note">Her hedef bağımsız bir QRadar'a karşılık gelir; kurallar hangi hedefe yayın yapacağını seçer. Bir hedefi kaldırmak için adını ve adresini boşaltıp Kaydet'e bas.</p>
+      <p class="settings-panel-note">Her hedef bağımsız bir QRadar'a karşılık gelir; kurallar hangi hedefe yayın yapacağını seçer. Token, form'a doğrudan yazılmaz — burada sadece token'ı tutan ortam değişkeninin adını belirtirsin, gerçek değeri sunucu ortamında ayarlarsın. Bir hedefi kaldırmak için adını ve adresini boşaltıp Kaydet'e bas.</p>
       <form method="post" style="padding:16px; display:flex; flex-direction:column; gap:14px">
         <input type="hidden" name="tab" value="gelismis">
         <input type="hidden" name="targets_present" value="1">
@@ -3057,13 +3815,14 @@ def render_qradar_hedefleri_paneli(config: AppConfig) -> str:
     </div>"""
 
 
-def render_hedef_satiri(target: QRadarTargetConfig, index: int) -> str:
-    ready = target_is_configured(target)
-    status_badge = (
-        '<span class="badge badge-success">Hazır</span>'
-        if ready
-        else '<span class="badge badge-warning">Ayarlanmadı</span>'
-    )
+def render_hedef_satiri(target: Instance, index: int) -> str:
+    issue = target_readiness_issue(target)
+    if not issue:
+        status_badge = '<span class="badge badge-success">Hazır</span>'
+    elif issue == "token":
+        status_badge = '<span class="badge badge-warning">Token ayarlanmadı</span>'
+    else:
+        status_badge = '<span class="badge badge-warning">Ayarlanmadı</span>'
     return f"""
     <div class="settings-panel" style="margin:0; background:var(--bg-1)">
       <div class="settings-panel-header">
@@ -3080,8 +3839,8 @@ def render_hedef_satiri(target: QRadarTargetConfig, index: int) -> str:
           <input class="form-input" type="text" name="target_base_url_{index}" value="{html.escape(target.base_url)}" placeholder="https://qradar.ornek.local">
         </div>
         <div class="form-group">
-          <label class="form-label">API Token</label>
-          <input class="form-input" type="password" name="target_api_token_{index}" value="" placeholder="Değiştirmek için gir, boş = mevcut token korunur" autocomplete="new-password">
+          <label class="form-label">Token ortam değişkeni</label>
+          <input class="form-input" type="text" name="target_token_env_{index}" value="{html.escape(target.api_token_env_var)}" placeholder="ör. QRADAR_TOKEN_LAB1">
         </div>
         <div class="form-group">
           <label class="form-label">API sürümü</label>
@@ -3093,6 +3852,14 @@ def render_hedef_satiri(target: QRadarTargetConfig, index: int) -> str:
             <input type="checkbox" name="target_verify_tls_{index}" {"checked" if target.verify_tls else ""}>
             <span class="toggle-track"></span>
             <span>TLS sertifikasını doğrula</span>
+          </label>
+        </div>
+        <div class="form-group" style="justify-content:center">
+          <label class="check toggle">
+            <input type="hidden" name="target_enabled_{index}_present" value="1">
+            <input type="checkbox" name="target_enabled_{index}" {"checked" if target.enabled else ""}>
+            <span class="toggle-track"></span>
+            <span>Etkin</span>
           </label>
         </div>
       </div>
@@ -3339,6 +4106,12 @@ h3 { font-size: 13px; font-weight: 600; color: var(--text-1); }
 .table tr.active td { background: var(--bg-active); }
 .cell-link { cursor: pointer; }
 .cell-link:hover { color: var(--accent); text-decoration: underline; }
+/* Kural Karşılaştırma's comparison table has one column per QRadar
+   instance -- an arbitrary, potentially-scrolling width. The row-label
+   column stays pinned so you don't lose track of which rule you're looking
+   at while scrolling right (the first table in this app where horizontal
+   scroll is a routine interaction, not an edge case). */
+.table .sticky-col { position: sticky; left: 0; background: var(--bg); z-index: 1; }
 .numeric { text-align: right; font-variant-numeric: tabular-nums; }
 .text-muted { color: var(--text-2); }
 
@@ -3628,14 +4401,31 @@ function submitFormAjax(form, submitter) {
     fetchUrl(action.split("?")[0] + "?" + new URLSearchParams(formData).toString(), targetSelector);
     return;
   }
+  // Scoped narrowly to buttons opting in via data-disable-on-submit — this
+  // app has no general submit-button-disabling convention, and adding one
+  // for every form here would be a much bigger change than one button
+  // (CRE "Şimdi Topla") actually needs, given it can sit unresponsive for a
+  // while and an impatient re-click would otherwise fire a second
+  // collect_all() run before the first response lands.
+  const busy = submitter && submitter.dataset.disableOnSubmit === "1" ? submitter : null;
+  if (busy) {
+    busy.disabled = true;
+    busy.dataset.origLabel = busy.textContent;
+    busy.textContent = busy.dataset.busyLabel || "Çalışıyor…";
+  }
+  const reenable = () => {
+    if (!busy) return;
+    busy.disabled = false;
+    if (busy.dataset.origLabel) busy.textContent = busy.dataset.origLabel;
+  };
   fetch(action, {
     method: method,
     headers: { "X-SOC-Fetch": "1", "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(formData),
   })
     .then(r => r.json())
-    .then(data => applySocResponse(data, targetSelector))
-    .catch(() => { form.submit(); });
+    .then(data => { reenable(); applySocResponse(data, targetSelector); })
+    .catch(() => { reenable(); form.submit(); });
 }
 
 function applySocResponse(data, targetSelector) {
@@ -3678,12 +4468,29 @@ function toggleReferansDetay(btn) {
   const slot = document.getElementById(btn.dataset.slot);
   if (!slot || slot.dataset.loaded === "1") return;
   slot.innerHTML = '<div class="empty-state">Yükleniyor…</div>';
-  fetch("/?tab=referans-setleri&set=" + encodeURIComponent(setName) + "&fragment=1", {
-    headers: { "X-SOC-Fetch": "1" },
-  })
+  const tab = btn.dataset.tab || "referans-setleri";
+  let url = "/?tab=" + encodeURIComponent(tab) + "&set=" + encodeURIComponent(setName) + "&fragment=1";
+  if (btn.dataset.instance) {
+    url += "&instance=" + encodeURIComponent(btn.dataset.instance);
+  }
+  fetch(url, { headers: { "X-SOC-Fetch": "1" } })
     .then(r => r.json())
     .then(data => { slot.innerHTML = data.panel_html; slot.dataset.loaded = "1"; })
     .catch(() => { slot.innerHTML = '<div class="form-error">Yüklenemedi, tekrar dene.</div>'; });
+}
+
+function toggleMitreSlot(btn) {
+  const slot = document.getElementById(btn.dataset.slot);
+  if (!slot || slot.dataset.loaded === "1") return;
+  slot.textContent = "Yükleniyor…";
+  const url = "/?tab=kural-karsilastirma&fragment=1"
+    + "&mitre_instance=" + encodeURIComponent(btn.dataset.instance)
+    + "&mitre_rule_id=" + encodeURIComponent(btn.dataset.ruleId);
+  fetch(url, { headers: { "X-SOC-Fetch": "1" } })
+    .then(r => r.json())
+    .then(data => { slot.innerHTML = data.panel_html; slot.dataset.loaded = "1"; })
+    .catch(() => { slot.innerHTML = '<span class="form-error">Yüklenemedi</span>'; });
+  btn.style.display = "none";
 }
 
 function initSocApp() {
@@ -3697,6 +4504,8 @@ function initSocApp() {
   document.body.addEventListener("click", e => {
     const referansBtn = e.target.closest(".referans-ac-kapa");
     if (referansBtn) { toggleReferansDetay(referansBtn); return; }
+    const mitreBtn = e.target.closest(".mitre-toggle");
+    if (mitreBtn) { toggleMitreSlot(mitreBtn); return; }
     const link = e.target.closest("a[data-nav]");
     if (!link) return;
     e.preventDefault();

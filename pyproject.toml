@@ -8,11 +8,24 @@ version = "0.1.0"
 description = "App that collects CTI indicators, previews them in a web UI, and syncs them into QRadar reference sets."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+# sqlalchemy backs the shared QRadar instance registry (qradar_cti_sync.db /
+# instance_registry) that both the core publish path and the CRE comparator
+# read from -- it's no longer CRE-specific, so it's a base dependency now.
+# The base install stops being zero-dependency here, a deliberate trade-off:
+# only fastapi/uvicorn (needed to actually *serve* the CRE comparator) stay
+# behind the optional [cre] extra.
+dependencies = [
+  "sqlalchemy>=2.0,<3.0",
+]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0.0",
+  "httpx>=0.28",
+]
+cre = [
+  "fastapi>=0.115",
+  "uvicorn>=0.30",
 ]
 
 [project.scripts]

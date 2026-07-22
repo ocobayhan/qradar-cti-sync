@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import sys
@@ -9,52 +10,75 @@ import unittest
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 import shutil
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from qradar_cti_sync.auth import auth_required, verify_credentials
 from qradar_cti_sync.config import save_config
+from qradar_cti_sync.credentials import get_stored_credential, set_stored_credential
+from qradar_cti_sync.cre_compare.collector import InstanceCollectionResult, SectionResult
+from qradar_cti_sync.cre_compare.models import RuleSnapshot
+from qradar_cti_sync.instance_registry import Instance
 from qradar_cti_sync.models import (
     AppConfig,
     IOCRecord,
     PublishRule,
     QRadarConfig,
-    QRadarTargetConfig,
     SourceConfig,
 )
 from qradar_cti_sync.sources import BUILTIN_SOURCES, parse_usom_api
 from qradar_cti_sync.web import (
     add_custom_source,
     add_global_excluded_value,
+    add_instance_reference_values,
     add_rule_from_filter,
     apply_rule_action,
     add_file_reference_values,
     append_audit_entry,
     backup_config_once,
+    collect_now_cre,
     collect_preview,
     config_from_form,
+    create_instance_reference_set,
     default_config,
     delete_custom_source,
+    delete_instance_reference_set,
+    delete_instance_reference_value,
     enabled_source_count,
     filter_audit_entries,
     filter_managed_rules,
     filter_reference_rows,
     filter_snapshot_items,
+    handle_post_action,
     LARGE_PUBLISH_BATCH_THRESHOLD,
     _backups_enabled,
+    _CRE_COLLECT_LOCK,
+    _fetch_instance_reference_sets,
+    _list_instances,
     _prune_old_backups,
+    _summarize_cre_collect_results,
     load_audit_entries,
     load_reference_set_content,
     mark_reference_sets_created,
     load_scan_snapshot,
     load_scan_snapshot_as_preview,
     normalize_manual_reference_values,
+    render_admin_giris_paneli,
     render_audit_tab,
     render_cti_deger_satiri,
     render_gelismis_tab,
+    render_instance_referans_seti_satiri,
+    render_kural_karsilastirma_liste,
+    render_kural_karsilastirma_tab,
+    render_mitre_slot,
     render_referans_seti_detay_govde,
     render_referans_setleri_tab,
+    render_tum_referans_setleri_liste,
+    render_tum_referans_setleri_tab,
     remove_file_reference_value,
     remove_global_excluded_value,
     render_cti_verisi_tab,
@@ -62,7 +86,9 @@ from qradar_cti_sync.web import (
     render_panel_tab,
     render_yayinla_tab,
     save_scan_snapshot,
+    set_admin_credential_from_form,
     target_is_configured,
+    target_readiness_issue,
     write_scan_snapshot,
     update_custom_source,
     with_builtin_source_catalog,
@@ -71,6 +97,8 @@ from qradar_cti_sync.web import (
     ThreadingHTTPServer,
     WebHandler,
 )
+from qradar_cti_sync.db import default_session_factory
+from qradar_cti_sync.instance_registry import add_or_update_instance
 from qradar_cti_sync.models import AggregatedIOC, CustomSourceConfig
 
 
@@ -548,16 +576,31 @@ class WebPreviewTests(unittest.TestCase):
             ["High IP"],
         )
 
-    def test_target_is_configured_detects_placeholder_values(self) -> None:
-        configured = QRadarTargetConfig(name="primary", base_url="https://qradar.corp.local", api_token="real-token")
-        placeholder_url = QRadarTargetConfig(name="draft", base_url="https://qradar.example.local", api_token="real-token")
-        placeholder_token = QRadarTargetConfig(name="draft2", base_url="https://qradar.corp.local", api_token="REPLACE_ME")
-        empty_url = QRadarTargetConfig(name="empty", base_url="", api_token="real-token")
+    def test_target_is_configured_detects_placeholder_url_and_missing_token(self) -> None:
+        os.environ["QCS_TEST_READY_TOKEN"] = "s3cr3t"
+        try:
+            configured = Instance(
+                name="primary", base_url="https://qradar.corp.local", api_token_env_var="QCS_TEST_READY_TOKEN"
+            )
+            placeholder_url = Instance(
+                name="draft", base_url="https://qradar.example.local", api_token_env_var="QCS_TEST_READY_TOKEN"
+            )
+            missing_token = Instance(
+                name="draft2", base_url="https://qradar.corp.local", api_token_env_var="QCS_TOKEN_NOT_SET"
+            )
+            empty_url = Instance(name="empty", base_url="", api_token_env_var="QCS_TEST_READY_TOKEN")
 
-        self.assertTrue(target_is_configured(configured))
-        self.assertFalse(target_is_configured(placeholder_url))
-        self.assertFalse(target_is_configured(placeholder_token))
-        self.assertFalse(target_is_configured(empty_url))
+            self.assertTrue(target_is_configured(configured))
+            self.assertFalse(target_is_configured(placeholder_url))
+            self.assertFalse(target_is_configured(missing_token))
+            self.assertFalse(target_is_configured(empty_url))
+
+            self.assertEqual(target_readiness_issue(configured), "")
+            self.assertEqual(target_readiness_issue(placeholder_url), "url")
+            self.assertEqual(target_readiness_issue(missing_token), "token")
+            self.assertEqual(target_readiness_issue(empty_url), "url")
+        finally:
+            os.environ.pop("QCS_TEST_READY_TOKEN", None)
 
     def test_add_custom_source_rejects_missing_fields_and_name_collisions(self) -> None:
         config = default_config()
@@ -1018,12 +1061,18 @@ class WebServerTransportTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         os.environ.pop("QRADAR_CTI_SYNC_UI_PASSWORD", None)
         cls.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_web_test_"))
+        # auth_required() now also checks for a DB-stored admin credential
+        # when the env var is absent (see CredentialsAuthTests) -- isolate
+        # this class's DB path so it can never accidentally pick up a
+        # credential left behind by another test or a real local dev run
+        # against the default state/qradar_cti_sync.db path.
+        cls._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(cls.temp_dir / "app.db")
         cls.config_path = cls.temp_dir / "config.json"
         config = replace(
             default_config(),
             sources=[],
             publish_rules=[],
-            qradar_targets=[],
             publish_mode="file",
             output_dir=str(cls.temp_dir / "state"),
             file_output_path=str(cls.temp_dir / "state" / "published.txt"),
@@ -1043,6 +1092,10 @@ class WebServerTransportTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=5)
+        if cls._original_db_path is None:
+            os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_DB_PATH"] = cls._original_db_path
         shutil.rmtree(cls.temp_dir, ignore_errors=True)
 
     def _connection(self) -> http.client.HTTPConnection:
@@ -1258,7 +1311,6 @@ class AuthTests(unittest.TestCase):
             default_config(),
             sources=[],
             publish_rules=[],
-            qradar_targets=[],
             publish_mode="file",
             output_dir=str(cls.temp_dir / "state"),
             file_output_path=str(cls.temp_dir / "state" / "published.txt"),
@@ -1340,6 +1392,636 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(authenticated_response.status, 200)
         self.assertNotIn("Kullanıcı adı", body)
         self.assertIn('id="tab-panel" class="tab-panel active"', body)
+
+
+def _fake_response(status: int, body: str):
+    response = MagicMock()
+    response.status = status
+    response.read.return_value = body.encode("utf-8")
+    response.__enter__.return_value = response
+    response.__exit__.return_value = False
+    return response
+
+
+class TumReferansSetleriTests(unittest.TestCase):
+    """The "Tüm Referans Setleri" tab -- instance-scoped reference-set
+    listing/management, genuinely separate from the rule-scoped Referans
+    Setleri tab covered by ReferansSetleriAccordionTests above. Mocks
+    urlopen at both client modules (qradar.py's QRadarClient for
+    create/add/delete, cre_compare.qradar_analytics_client's
+    QRadarAnalyticsClient for the live "which sets exist" listing) --
+    same pattern test_qradar.py and test_cre_qradar_analytics_client.py
+    already use, so no real network calls happen."""
+
+    def setUp(self) -> None:
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_tum_refset_test_"))
+        self._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(self.temp_dir / "app.db")
+        os.environ["QCS_TEST_INSTANCE_TOKEN"] = "s3cr3t"
+        with default_session_factory()() as session:
+            add_or_update_instance(
+                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="QCS_TEST_INSTANCE_TOKEN"
+            )
+            session.commit()
+
+    def tearDown(self) -> None:
+        os.environ.pop("QCS_TEST_INSTANCE_TOKEN", None)
+        if self._original_db_path is None:
+            os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_DB_PATH"] = self._original_db_path
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_list_instances_reflects_the_shared_registry(self) -> None:
+        self.assertEqual([i.name for i in _list_instances()], ["lab1"])
+
+    def test_fetch_instance_reference_sets_reports_missing_token(self) -> None:
+        instance = _list_instances()[0]
+        instance.api_token_env_var = "QCS_TOKEN_DOES_NOT_EXIST"
+        sets, error = _fetch_instance_reference_sets(instance)
+        self.assertEqual(sets, [])
+        self.assertIn("QCS_TOKEN_DOES_NOT_EXIST", error)
+
+    @patch("qradar_cti_sync.cre_compare.qradar_analytics_client.urlopen")
+    def test_fetch_instance_reference_sets_returns_live_list(self, mock_urlopen) -> None:
+        payload = [{"name": "SET_A", "element_type": "IP", "number_of_elements": 3, "time_to_live": "7 days"}]
+        mock_urlopen.return_value = _fake_response(200, json.dumps(payload))
+        instance = _list_instances()[0]
+        sets, error = _fetch_instance_reference_sets(instance)
+        self.assertEqual(error, "")
+        self.assertEqual(sets[0]["name"], "SET_A")
+
+    @patch("qradar_cti_sync.cre_compare.qradar_analytics_client.urlopen")
+    def test_render_liste_shows_instance_picker_and_fetched_sets(self, mock_urlopen) -> None:
+        payload = [{"name": "SET_A", "element_type": "IP", "number_of_elements": 3, "time_to_live": "7 days"}]
+        mock_urlopen.return_value = _fake_response(200, json.dumps(payload))
+        rendered = render_tum_referans_setleri_liste({"instance": "lab1"})
+        self.assertIn("lab1", rendered)
+        self.assertIn("SET_A", rendered)
+        self.assertIn("3", rendered)
+
+    def test_render_liste_with_no_instances_shows_empty_state(self) -> None:
+        with default_session_factory()() as session:
+            from qradar_cti_sync.instance_registry import delete_instance
+
+            delete_instance(session, "lab1")
+            session.commit()
+        rendered = render_tum_referans_setleri_liste({})
+        self.assertIn("Henüz QRadar hedefi eklenmedi", rendered)
+
+    def test_render_instance_referans_seti_satiri_includes_instance_dataset(self) -> None:
+        row = render_instance_referans_seti_satiri("lab1", {"name": "SET_A", "element_type": "IP"})
+        self.assertIn('data-instance="lab1"', row)
+        self.assertIn('data-tab="tum-referans-setleri"', row)
+
+    def test_tab_dispatch_routes_to_list_or_detail_based_on_params(self) -> None:
+        with patch("qradar_cti_sync.cre_compare.qradar_analytics_client.urlopen") as mock_urlopen:
+            mock_urlopen.return_value = _fake_response(200, "[]")
+            list_html = render_tum_referans_setleri_tab(default_config(), {})
+            self.assertIn("Tüm Referans Setleri", list_html)
+
+        with patch("qradar_cti_sync.qradar.urlopen") as mock_urlopen:
+            mock_urlopen.return_value = _fake_response(200, json.dumps({"name": "SET_A", "data": []}))
+            detail_html = render_tum_referans_setleri_tab(default_config(), {"instance": "lab1", "set": "SET_A"})
+            self.assertIn("SET_A", detail_html)
+
+    @patch("qradar_cti_sync.qradar.urlopen")
+    def test_create_instance_reference_set_creates_and_reports_success(self, mock_urlopen) -> None:
+        mock_urlopen.return_value = _fake_response(200, "{}")
+        instance = _list_instances()[0]
+        message = create_instance_reference_set(instance, "NEW_SET", "IP", "7 days")
+        self.assertEqual(message, "NEW_SET oluşturuldu")
+
+    def test_create_instance_reference_set_requires_a_name(self) -> None:
+        instance = _list_instances()[0]
+        message = create_instance_reference_set(instance, "", "IP", None)
+        self.assertEqual(message, "Referans seti adı gerekli")
+
+    @patch("qradar_cti_sync.qradar.urlopen")
+    def test_add_instance_reference_values_falls_back_to_domain_parsing(self, mock_urlopen) -> None:
+        mock_urlopen.return_value = _fake_response(200, "{}")
+        instance = _list_instances()[0]
+        message = add_instance_reference_values(instance, "SET_A", "evil.example.com")
+        self.assertIn("1 değer eklendi", message)
+
+    def test_add_instance_reference_values_rejects_when_nothing_valid(self) -> None:
+        instance = _list_instances()[0]
+        message = add_instance_reference_values(instance, "SET_A", "not a valid value !!!")
+        self.assertEqual(message, "Geçerli bir değer girilmedi")
+
+    @patch("qradar_cti_sync.qradar.urlopen")
+    def test_delete_instance_reference_value_reports_success(self, mock_urlopen) -> None:
+        mock_urlopen.return_value = _fake_response(200, "{}")
+        instance = _list_instances()[0]
+        message = delete_instance_reference_value(instance, "SET_A", "1.1.1.1")
+        self.assertEqual(message, "1.1.1.1 silindi (SET_A)")
+
+    @patch("qradar_cti_sync.qradar.urlopen")
+    def test_delete_instance_reference_set_reports_success(self, mock_urlopen) -> None:
+        mock_urlopen.return_value = _fake_response(200, "{}")
+        instance = _list_instances()[0]
+        message = delete_instance_reference_set(instance, "SET_A")
+        self.assertEqual(message, "SET_A silindi")
+
+    def test_actions_raise_a_clear_error_when_token_env_var_is_unset(self) -> None:
+        instance = _list_instances()[0]
+        instance.api_token_env_var = "QCS_TOKEN_DOES_NOT_EXIST"
+        with self.assertRaises(ValueError):
+            delete_instance_reference_set(instance, "SET_A")
+
+    @patch("qradar_cti_sync.qradar.urlopen")
+    def test_handle_post_action_create_lands_on_the_new_sets_detail_view(self, mock_urlopen) -> None:
+        mock_urlopen.return_value = _fake_response(200, "{}")
+        config_path = self.temp_dir / "config.json"
+        save_config(default_config(), config_path)
+        form = {
+            "tab": ["tum-referans-setleri"],
+            "instance": ["lab1"],
+            "new_set_name": ["NEW_SET"],
+            "new_set_element_type": ["IP"],
+            "action": ["create_instance_refset"],
+        }
+        params = {k: v[0] for k, v in form.items()}
+        config, tab, message, preview = handle_post_action(form, params, config_path)
+        self.assertEqual(tab, "tum-referans-setleri")
+        self.assertEqual(message, "NEW_SET oluşturuldu")
+        self.assertEqual(params["set"], "NEW_SET")
+
+    @patch("qradar_cti_sync.qradar.urlopen")
+    def test_handle_post_action_delete_set_bounces_back_to_the_list(self, mock_urlopen) -> None:
+        mock_urlopen.return_value = _fake_response(200, "{}")
+        config_path = self.temp_dir / "config.json"
+        save_config(default_config(), config_path)
+        form = {
+            "tab": ["tum-referans-setleri"],
+            "instance": ["lab1"],
+            "set": ["SET_A"],
+            "action": ["delete_instance_refset"],
+        }
+        params = {k: v[0] for k, v in form.items()}
+        config, tab, message, preview = handle_post_action(form, params, config_path)
+        self.assertEqual(message, "SET_A silindi")
+        self.assertEqual(params["set"], "")
+
+    @patch("qradar_cti_sync.qradar.urlopen")
+    def test_handle_post_action_unknown_instance_reports_a_clear_message(self, mock_urlopen) -> None:
+        config_path = self.temp_dir / "config.json"
+        save_config(default_config(), config_path)
+        form = {
+            "tab": ["tum-referans-setleri"],
+            "instance": ["does-not-exist"],
+            "set": ["SET_A"],
+            "action": ["delete_instance_refset"],
+        }
+        params = {k: v[0] for k, v in form.items()}
+        config, tab, message, preview = handle_post_action(form, params, config_path)
+        self.assertIn("QRadar hedefi bulunamadı", message)
+        mock_urlopen.assert_not_called()
+
+
+class KuralKarsilastirmaTests(unittest.TestCase):
+    """Cross-instance CRE rule comparison tab -- the render layer on top of
+    comparison.py's already-separately-tested grouping logic (see
+    test_cre_comparison.py). These tests exercise the tab's own concerns:
+    empty state, the never-collected/disabled instance distinction, and
+    dispatch of the MITRE lazy-fragment sub-route."""
+
+    def setUp(self) -> None:
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_kural_karsilastirma_test_"))
+        self._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(self.temp_dir / "app.db")
+        os.environ["QCS_KK_TOKEN_LAB1"] = "s3cr3t-1"
+        os.environ["QCS_KK_TOKEN_LAB2"] = "s3cr3t-2"
+
+    def tearDown(self) -> None:
+        os.environ.pop("QCS_KK_TOKEN_LAB1", None)
+        os.environ.pop("QCS_KK_TOKEN_LAB2", None)
+        if self._original_db_path is None:
+            os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_DB_PATH"] = self._original_db_path
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _add_instance(
+        self, name: str, token_env: str, enabled: bool = True, last_collected_at=None, last_error=None
+    ) -> int:
+        with default_session_factory()() as session:
+            instance = add_or_update_instance(
+                session, name=name, base_url=f"https://{name}", api_token_env_var=token_env, enabled=enabled
+            )
+            session.commit()
+            session.refresh(instance)
+            if last_collected_at is not None or last_error is not None:
+                instance.last_collected_at = last_collected_at
+                instance.last_error = last_error
+                session.commit()
+            return instance.id
+
+    def _add_snapshot(
+        self, instance_id: int, rule_id: str, name: str, identifier: str | None, enabled: bool = True, origin: str = "SYSTEM"
+    ) -> None:
+        with default_session_factory()() as session:
+            session.add(
+                RuleSnapshot(
+                    instance_id=instance_id,
+                    rule_id=rule_id,
+                    rule_name=name,
+                    rule_type="EVENT",
+                    enabled=enabled,
+                    owner="admin",
+                    origin=origin,
+                    identifier=identifier,
+                    content_hash=f"h-{instance_id}-{rule_id}",
+                    raw_response={},
+                )
+            )
+            session.commit()
+
+    def test_render_liste_with_no_instances_shows_empty_state(self) -> None:
+        rendered = render_kural_karsilastirma_liste({})
+        self.assertIn("Henüz QRadar hedefi eklenmedi", rendered)
+
+    def test_render_liste_shows_instance_status_strip(self) -> None:
+        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        rendered = render_kural_karsilastirma_liste({})
+        self.assertIn("lab1", rendered)
+        self.assertIn("Hiç toplanmadı", rendered)
+
+    def test_render_liste_shows_error_badge_for_instance_with_last_error(self) -> None:
+        import datetime as dt
+
+        self._add_instance(
+            "lab1", "QCS_KK_TOKEN_LAB1", last_collected_at=dt.datetime.now(dt.timezone.utc), last_error="401 Unauthorized"
+        )
+        rendered = render_kural_karsilastirma_liste({})
+        self.assertIn("401 Unauthorized", rendered)
+
+    def test_render_liste_never_collected_and_disabled_headers_are_distinct(self) -> None:
+        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")  # never collected
+        self._add_instance("lab2", "QCS_KK_TOKEN_LAB2", enabled=False)  # disabled
+        rendered = render_kural_karsilastirma_liste({})
+        self.assertIn("hiç toplanmadı", rendered)
+        self.assertIn("devre dışı", rendered)
+
+    def test_render_liste_merges_shared_identifier_and_keeps_instance_only_rule_separate(self) -> None:
+        lab1_id = self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        lab2_id = self._add_instance("lab2", "QCS_KK_TOKEN_LAB2")
+        self._add_snapshot(lab1_id, "10", "Shared Rule", "id-shared")
+        self._add_snapshot(lab2_id, "77", "Shared Rule", "id-shared")
+        self._add_snapshot(lab1_id, "11", "Lab1 Only Rule", "id-lab1-only")
+
+        rendered = render_kural_karsilastirma_liste({})
+
+        self.assertIn("lab1", rendered)
+        self.assertIn("lab2", rendered)
+        self.assertIn("Shared Rule", rendered)
+        self.assertIn("Lab1 Only Rule", rendered)
+        self.assertIn('data-rule-id="10"', rendered)
+        self.assertIn('data-rule-id="77"', rendered)
+        # The shared rule is ONE row (one identifier caption), not two.
+        self.assertEqual(rendered.count("id-shared"), 1)
+        # Lab1-only rule's lab2 cell is a plain muted dash.
+        self.assertIn('<td class="text-muted">—</td>', rendered)
+
+    def test_search_filters_rows_by_rule_name(self) -> None:
+        lab1_id = self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        self._add_snapshot(lab1_id, "10", "Excessive Failed Logins", "id-1")
+        self._add_snapshot(lab1_id, "11", "Port Scan Detected", "id-2")
+
+        rendered = render_kural_karsilastirma_liste({"q": "Failed Logins"})
+
+        self.assertIn("Excessive Failed Logins", rendered)
+        self.assertNotIn("Port Scan Detected", rendered)
+
+    def test_tab_dispatch_routes_to_list_by_default(self) -> None:
+        rendered = render_kural_karsilastirma_tab(default_config(), {})
+        self.assertIn("Kural Karşılaştırma", rendered)
+
+    @patch("qradar_cti_sync.web.UseCaseManagerClient")
+    def test_tab_dispatch_routes_fragment_params_to_mitre_slot(self, mock_client_cls) -> None:
+        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        mock_client_cls.return_value.get_rule_mapping.return_value = {"tactics": ["TA0001"]}
+
+        rendered = render_kural_karsilastirma_tab(
+            default_config(), {"fragment": "1", "mitre_instance": "lab1", "mitre_rule_id": "10"}
+        )
+
+        self.assertIn("MITRE eşlemesi var", rendered)
+        # A fragment response is the bare slot content, not the full page.
+        self.assertNotIn("Kural Karşılaştırma", rendered)
+
+    def test_render_mitre_slot_unknown_instance_shows_dash(self) -> None:
+        rendered = render_mitre_slot("does-not-exist", "10")
+        self.assertIn("—", rendered)
+
+    def test_render_mitre_slot_missing_token_shows_dash(self) -> None:
+        self._add_instance("lab1", "QCS_TOKEN_NOT_SET")
+        rendered = render_mitre_slot("lab1", "10")
+        self.assertIn("—", rendered)
+
+    @patch("qradar_cti_sync.web.UseCaseManagerClient")
+    def test_render_mitre_slot_shows_badge_when_mapping_found(self, mock_client_cls) -> None:
+        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        mock_client_cls.return_value.get_rule_mapping.return_value = {"tactics": ["TA0001"]}
+        rendered = render_mitre_slot("lab1", "10")
+        self.assertIn("MITRE eşlemesi var", rendered)
+
+    @patch("qradar_cti_sync.web.UseCaseManagerClient")
+    def test_render_mitre_slot_shows_no_data_when_mapping_absent(self, mock_client_cls) -> None:
+        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        mock_client_cls.return_value.get_rule_mapping.return_value = None
+        rendered = render_mitre_slot("lab1", "10")
+        self.assertIn("Eşleme yok", rendered)
+
+
+class CreCollectNowTests(unittest.TestCase):
+    """The "Şimdi Topla" trigger -- collect_now_cre()'s own summarization
+    plus the in-flight guard (_CRE_COLLECT_LOCK). collect_all() itself is
+    always mocked here; its real behavior (per-instance error isolation,
+    concurrent collection across instances) is already covered by
+    test_cre_collector.py."""
+
+    def setUp(self) -> None:
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_cre_collect_now_test_"))
+        self._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(self.temp_dir / "app.db")
+
+    def tearDown(self) -> None:
+        if self._original_db_path is None:
+            os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_DB_PATH"] = self._original_db_path
+        # Belt-and-suspenders: a failure inside a test that manipulates this
+        # module-level lock shouldn't be able to deadlock every later test
+        # that exercises the same action.
+        if _CRE_COLLECT_LOCK.locked():
+            _CRE_COLLECT_LOCK.release()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_summarize_results_reports_changes_and_errors(self) -> None:
+        results = [
+            InstanceCollectionResult(
+                instance_name="lab1",
+                rules=SectionResult(fetched=5, changed=2),
+                building_blocks=SectionResult(fetched=1, changed=0),
+                reference_sets=SectionResult(fetched=3, changed=1),
+            ),
+            InstanceCollectionResult(instance_name="lab2", error="Environment variable not set"),
+        ]
+
+        message = _summarize_cre_collect_results(results)
+
+        self.assertIn("lab1: 3 değişiklik", message)
+        self.assertIn("lab2: hata (Environment variable not set)", message)
+
+    def test_summarize_results_empty_reports_no_active_targets(self) -> None:
+        self.assertEqual(_summarize_cre_collect_results([]), "Etkin QRadar hedefi yok")
+
+    @patch("qradar_cti_sync.web.collect_all")
+    def test_collect_now_cre_calls_collect_all_and_releases_lock(self, mock_collect_all) -> None:
+        mock_collect_all.return_value = []
+
+        message = collect_now_cre()
+
+        self.assertEqual(message, "Etkin QRadar hedefi yok")
+        mock_collect_all.assert_called_once()
+        self.assertFalse(_CRE_COLLECT_LOCK.locked())
+
+    @patch("qradar_cti_sync.web.collect_all")
+    def test_collect_now_cre_rejects_concurrent_submission(self, mock_collect_all) -> None:
+        _CRE_COLLECT_LOCK.acquire()
+        try:
+            message = collect_now_cre()
+        finally:
+            _CRE_COLLECT_LOCK.release()
+
+        self.assertEqual(message, "Toplama zaten sürüyor, lütfen bekleyin")
+        mock_collect_all.assert_not_called()
+
+    @patch("qradar_cti_sync.web.collect_all")
+    def test_collect_now_cre_releases_lock_even_if_collect_all_raises(self, mock_collect_all) -> None:
+        mock_collect_all.side_effect = RuntimeError("boom")
+
+        with self.assertRaises(RuntimeError):
+            collect_now_cre()
+
+        self.assertFalse(_CRE_COLLECT_LOCK.locked())
+
+    @patch("qradar_cti_sync.web.collect_all")
+    def test_handle_post_action_cre_collect_now_lands_on_kural_karsilastirma_tab(self, mock_collect_all) -> None:
+        mock_collect_all.return_value = []
+        config_path = self.temp_dir / "config.json"
+        save_config(default_config(), config_path)
+        form = {"tab": ["kural-karsilastirma"], "action": ["cre_collect_now"]}
+        params = {k: v[0] for k, v in form.items()}
+
+        config, tab, message, preview = handle_post_action(form, params, config_path)
+
+        self.assertEqual(tab, "kural-karsilastirma")
+        self.assertEqual(message, "Etkin QRadar hedefi yok")
+
+
+class StoredAdminCredentialTests(unittest.TestCase):
+    """The DB-stored admin credential fallback (credentials.py) -- only
+    ever consulted when QRADAR_CTI_SYNC_UI_PASSWORD is unset. Covers
+    auth_required()/verify_credentials()'s env-wins-when-set precedence,
+    the Gelişmiş panel's three render states (nothing configured / DB
+    credential active / env-var controlled), and set_admin_credential_from_
+    form's validation (current-password check on change, mismatched
+    confirmation, minimum length, empty fields)."""
+
+    def setUp(self) -> None:
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_admin_cred_test_"))
+        self._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        self._original_username = os.environ.get("QRADAR_CTI_SYNC_UI_USERNAME")
+        self._original_password = os.environ.get("QRADAR_CTI_SYNC_UI_PASSWORD")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(self.temp_dir / "app.db")
+        os.environ.pop("QRADAR_CTI_SYNC_UI_USERNAME", None)
+        os.environ.pop("QRADAR_CTI_SYNC_UI_PASSWORD", None)
+
+    def tearDown(self) -> None:
+        if self._original_db_path is None:
+            os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_DB_PATH"] = self._original_db_path
+        if self._original_username is None:
+            os.environ.pop("QRADAR_CTI_SYNC_UI_USERNAME", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_UI_USERNAME"] = self._original_username
+        if self._original_password is None:
+            os.environ.pop("QRADAR_CTI_SYNC_UI_PASSWORD", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_UI_PASSWORD"] = self._original_password
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    # -- auth_required() / verify_credentials() --------------------------
+
+    def test_auth_not_required_when_nothing_is_configured(self) -> None:
+        self.assertFalse(auth_required())
+
+    def test_auth_required_once_a_db_credential_is_set(self) -> None:
+        with default_session_factory()() as session:
+            set_stored_credential(session, "admin", "s3cr3t-passw0rd")
+
+        self.assertTrue(auth_required())
+
+    def test_verify_credentials_against_db_stored_credential(self) -> None:
+        with default_session_factory()() as session:
+            set_stored_credential(session, "admin", "s3cr3t-passw0rd")
+
+        self.assertTrue(verify_credentials("admin", "s3cr3t-passw0rd"))
+        self.assertFalse(verify_credentials("admin", "wrong-password"))
+        self.assertFalse(verify_credentials("someone-else", "s3cr3t-passw0rd"))
+
+    def test_env_var_wins_over_db_stored_credential_even_when_both_exist(self) -> None:
+        with default_session_factory()() as session:
+            set_stored_credential(session, "db-admin", "db-password")
+        os.environ["QRADAR_CTI_SYNC_UI_USERNAME"] = "env-admin"
+        os.environ["QRADAR_CTI_SYNC_UI_PASSWORD"] = "env-password"
+
+        self.assertTrue(verify_credentials("env-admin", "env-password"))
+        # The DB-stored credential must NOT still work once an env var is
+        # set -- env wins outright, it doesn't merge/fall through.
+        self.assertFalse(verify_credentials("db-admin", "db-password"))
+
+    # -- render_admin_giris_paneli() --------------------------------------
+
+    def test_panel_shows_setup_form_when_nothing_configured(self) -> None:
+        rendered = render_admin_giris_paneli()
+
+        self.assertIn("Kapalı", rendered)
+        self.assertIn("name=\"new_admin_username\"", rendered)
+        self.assertNotIn("current_admin_password", rendered)
+
+    def test_panel_shows_change_form_with_current_password_field_once_credential_exists(self) -> None:
+        with default_session_factory()() as session:
+            set_stored_credential(session, "admin", "s3cr3t-passw0rd")
+
+        rendered = render_admin_giris_paneli()
+
+        self.assertIn("admin", rendered)
+        self.assertIn("current_admin_password", rendered)
+
+    def test_panel_shows_env_controlled_note_and_hides_form_when_env_var_set(self) -> None:
+        os.environ["QRADAR_CTI_SYNC_UI_USERNAME"] = "env-admin"
+        os.environ["QRADAR_CTI_SYNC_UI_PASSWORD"] = "env-password"
+
+        rendered = render_admin_giris_paneli()
+
+        self.assertIn("ortam değişkeni", rendered)
+        self.assertNotIn("name=\"new_admin_username\"", rendered)
+
+    # -- set_admin_credential_from_form() ---------------------------------
+
+    def test_first_time_set_needs_no_current_password(self) -> None:
+        form = {
+            "new_admin_username": ["admin"],
+            "new_admin_password": ["s3cr3t-passw0rd"],
+            "new_admin_password_confirm": ["s3cr3t-passw0rd"],
+        }
+
+        message = set_admin_credential_from_form(form)
+
+        self.assertEqual(message, "Yönetici girişi güncellendi")
+        self.assertTrue(verify_credentials("admin", "s3cr3t-passw0rd"))
+
+    def test_change_succeeds_with_correct_current_password(self) -> None:
+        with default_session_factory()() as session:
+            set_stored_credential(session, "admin", "old-password")
+        form = {
+            "current_admin_password": ["old-password"],
+            "new_admin_username": ["admin"],
+            "new_admin_password": ["new-password-123"],
+            "new_admin_password_confirm": ["new-password-123"],
+        }
+
+        message = set_admin_credential_from_form(form)
+
+        self.assertEqual(message, "Yönetici girişi güncellendi")
+        self.assertTrue(verify_credentials("admin", "new-password-123"))
+        self.assertFalse(verify_credentials("admin", "old-password"))
+
+    def test_change_rejected_with_wrong_current_password(self) -> None:
+        with default_session_factory()() as session:
+            set_stored_credential(session, "admin", "old-password")
+        form = {
+            "current_admin_password": ["totally-wrong"],
+            "new_admin_username": ["admin"],
+            "new_admin_password": ["new-password-123"],
+            "new_admin_password_confirm": ["new-password-123"],
+        }
+
+        message = set_admin_credential_from_form(form)
+
+        self.assertEqual(message, "Mevcut şifre yanlış")
+        self.assertTrue(verify_credentials("admin", "old-password"))
+
+    def test_rejects_mismatched_confirmation(self) -> None:
+        form = {
+            "new_admin_username": ["admin"],
+            "new_admin_password": ["s3cr3t-passw0rd"],
+            "new_admin_password_confirm": ["different-password"],
+        }
+
+        message = set_admin_credential_from_form(form)
+
+        self.assertEqual(message, "Yeni şifreler eşleşmiyor")
+        self.assertFalse(auth_required())
+
+    def test_rejects_password_shorter_than_eight_characters(self) -> None:
+        form = {
+            "new_admin_username": ["admin"],
+            "new_admin_password": ["short"],
+            "new_admin_password_confirm": ["short"],
+        }
+
+        message = set_admin_credential_from_form(form)
+
+        self.assertEqual(message, "Şifre en az 8 karakter olmalı")
+        self.assertFalse(auth_required())
+
+    def test_rejects_empty_username_or_password(self) -> None:
+        form = {
+            "new_admin_username": [""],
+            "new_admin_password": ["s3cr3t-passw0rd"],
+            "new_admin_password_confirm": ["s3cr3t-passw0rd"],
+        }
+
+        message = set_admin_credential_from_form(form)
+
+        self.assertEqual(message, "Kullanıcı adı ve şifre boş olamaz")
+
+    def test_blocked_when_env_var_controls_auth(self) -> None:
+        os.environ["QRADAR_CTI_SYNC_UI_USERNAME"] = "env-admin"
+        os.environ["QRADAR_CTI_SYNC_UI_PASSWORD"] = "env-password"
+        form = {
+            "new_admin_username": ["admin"],
+            "new_admin_password": ["s3cr3t-passw0rd"],
+            "new_admin_password_confirm": ["s3cr3t-passw0rd"],
+        }
+
+        message = set_admin_credential_from_form(form)
+
+        self.assertEqual(message, "Yönetici girişi ortam değişkeniyle kontrol ediliyor, buradan değiştirilemez")
+        with default_session_factory()() as session:
+            self.assertIsNone(get_stored_credential(session))
+
+    def test_handle_post_action_lands_on_gelismis_tab(self) -> None:
+        config_path = self.temp_dir / "config.json"
+        save_config(default_config(), config_path)
+        form = {
+            "tab": ["gelismis"],
+            "action": ["set_admin_credential"],
+            "new_admin_username": ["admin"],
+            "new_admin_password": ["s3cr3t-passw0rd"],
+            "new_admin_password_confirm": ["s3cr3t-passw0rd"],
+        }
+        params = {k: v[0] for k, v in form.items()}
+
+        config, tab, message, preview = handle_post_action(form, params, config_path)
+
+        self.assertEqual(tab, "gelismis")
+        self.assertEqual(message, "Yönetici girişi güncellendi")
 
 
 if __name__ == "__main__":

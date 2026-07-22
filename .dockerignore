@@ -5,6 +5,7 @@ __pycache__/
 config/
 state/
 backups/
+cre_data/
 tests/
 docs/
 .env

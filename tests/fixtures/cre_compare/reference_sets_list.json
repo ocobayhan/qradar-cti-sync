@@ -1,0 +1,16 @@
+[
+  {
+    "name": "CTI_IP_PRIMARY_HIGH",
+    "element_type": "IP",
+    "number_of_elements": 192842,
+    "time_to_live": "7 days",
+    "timeout_type": "LAST_SEEN"
+  },
+  {
+    "name": "Authorized_DNS_Servers",
+    "element_type": "IP",
+    "number_of_elements": 4,
+    "time_to_live": null,
+    "timeout_type": "FIRST_SEEN"
+  }
+]

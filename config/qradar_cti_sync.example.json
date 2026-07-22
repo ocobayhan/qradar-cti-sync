@@ -39,15 +39,6 @@
       "interval_seconds": 1800
     }
   ],
-  "qradar_targets": [
-    {
-      "name": "primary",
-      "base_url": "https://qradar.example.local",
-      "api_token": "REPLACE_ME",
-      "api_version": "16.0",
-      "verify_tls": true
-    }
-  ],
   "publish_rules": [
     {
       "name": "High confidence IP",

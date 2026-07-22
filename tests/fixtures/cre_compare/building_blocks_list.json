@@ -1,0 +1,34 @@
+[
+  {
+    "id": 200001,
+    "name": "BB:HostDefinition: Authorized DNS Servers",
+    "building_block_type": "EVENT",
+    "enabled": true,
+    "owner": "admin",
+    "origin": "SYSTEM",
+    "base_capacity": 5,
+    "base_host_id": 1,
+    "average_capacity": 5,
+    "capacity_timestamp": 1753000000000,
+    "identifier": "1e2d3c4b-5a6f-4e7d-8c9b-0a1b2c3d4e5f",
+    "linked_rule_identifier": null,
+    "creation_date": 1650000000000,
+    "modification_date": 1680000000000
+  },
+  {
+    "id": 200002,
+    "name": "BB:CategoryDefinition: Suspicious Event Categories",
+    "building_block_type": "EVENT",
+    "enabled": true,
+    "owner": "admin",
+    "origin": "USER",
+    "base_capacity": 8,
+    "base_host_id": 1,
+    "average_capacity": 7,
+    "capacity_timestamp": 1753000000000,
+    "identifier": "9d8c7b6a-5f4e-4d3c-2b1a-0f9e8d7c6b5a",
+    "linked_rule_identifier": null,
+    "creation_date": 1660000000000,
+    "modification_date": 1690000000000
+  }
+]

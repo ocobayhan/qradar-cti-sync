@@ -1,0 +1,50 @@
+[
+  {
+    "id": 100001,
+    "name": "Excessive Firewall Denies From Single Source",
+    "type": "EVENT",
+    "enabled": true,
+    "owner": "admin",
+    "origin": "SYSTEM",
+    "base_capacity": 120,
+    "base_host_id": 1,
+    "average_capacity": 118,
+    "capacity_timestamp": 1753000000000,
+    "identifier": "8f14e45f-ceea-467e-bd76-9b1804bc4fd2",
+    "linked_rule_identifier": null,
+    "creation_date": 1700000000000,
+    "modification_date": 1750000000000
+  },
+  {
+    "id": 100002,
+    "name": "CTI Indicator Match - High Confidence",
+    "type": "EVENT",
+    "enabled": true,
+    "owner": "admin",
+    "origin": "USER",
+    "base_capacity": 45,
+    "base_host_id": 1,
+    "average_capacity": 40,
+    "capacity_timestamp": 1753000000000,
+    "identifier": "3c9f6e2a-1b4d-4a7e-9c3f-2d8e5a6b7c1d",
+    "linked_rule_identifier": null,
+    "creation_date": 1712000000000,
+    "modification_date": 1752000000000
+  },
+  {
+    "id": 100003,
+    "name": "Disabled Legacy Rule",
+    "type": "EVENT",
+    "enabled": false,
+    "owner": "admin",
+    "origin": "USER",
+    "base_capacity": 0,
+    "base_host_id": 1,
+    "average_capacity": 0,
+    "capacity_timestamp": 1753000000000,
+    "identifier": "5a2b8c4d-6e1f-4d9a-8b3c-7f0e1a2b3c4d",
+    "linked_rule_identifier": null,
+    "creation_date": 1650000000000,
+    "modification_date": 1690000000000
+  }
+]
