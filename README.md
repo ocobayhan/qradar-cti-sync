@@ -65,7 +65,7 @@ qradar-cti-sync cre add-instance --name lab1 --base-url https://qradar-lab.local
 qradar-cti-sync cre list-instances
 ```
 
-The API token itself is never stored in config or the database — `--token-env` names an environment variable resolved at connection time (`QRADAR_TOKEN_LAB1` in the example above; pick any name, then set it in your shell or `.env`). Upgrading from a version that stored QRadar targets in the config file's `qradar_targets` field? Run `qradar-cti-sync migrate-targets` once — it moves them into the registry and prints the environment variable name to set for each target's token (never the token value itself); safe to run again, a second run is a no-op.
+There are two ways to give an instance its API token: name an environment variable (`--token-env` above, resolved at connection time, never stored) for Docker/secrets-manager-style setups, or paste the token directly into the **Token** field on the Gelişmiş tab's instance form. A pasted token is encrypted at rest (Fernet/AES, key auto-generated into `state/.secret_key` on first use — override with `QRADAR_CTI_SYNC_SECRET_KEY` if you want the key stored elsewhere) and the form never displays it again once saved, only a masked placeholder; leaving the field blank on a later save keeps whatever's already stored. If both are set for the same instance, the pasted/encrypted token wins. Upgrading from a version that stored QRadar targets in the config file's `qradar_targets` field? Run `qradar-cti-sync migrate-targets` once — it moves them into the registry and prints the environment variable name to set for each target's token (never the token value itself); safe to run again, a second run is a no-op.
 
 ## CRE Rule Comparator
 

@@ -19,9 +19,17 @@ def _utcnow() -> dt.datetime:
 class Instance(Base):
     """A registered QRadar Console -- the single, shared source of truth
     for "which QRadar instances exist and how do we talk to them" across
-    both the CTI-sync publish path and the CRE comparator. api_token_env_var
-    holds the *name* of an environment variable, never the token itself;
-    resolve_token() below resolves the real value at connection time."""
+    both the CTI-sync publish path and the CRE comparator.
+
+    Two ways to supply the API token, resolve_token() below picks between
+    them: api_token_env_var names an environment variable (never stores
+    the value itself -- the original model, still the only option for
+    Docker/env-var-managed secrets), or encrypted_token holds the token
+    encrypted at rest (qradar_cti_sync.secrets, Fernet) so it can be typed
+    directly into the web form -- the form only ever writes to this
+    column, never displays it back once saved. encrypted_token wins
+    when both are present (set_instance_token() is always a deliberate,
+    most-recent action)."""
 
     __tablename__ = "instances"
 
@@ -31,6 +39,7 @@ class Instance(Base):
     api_version: Mapped[str] = mapped_column(String(32), nullable=False, default="16.0")
     verify_tls: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     api_token_env_var: Mapped[str] = mapped_column(String(255), nullable=False)
+    encrypted_token: Mapped[str | None] = mapped_column(String, nullable=True)
     sync_interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
@@ -101,7 +110,28 @@ def delete_instance(session: Session, name: str) -> bool:
 
 
 def resolve_token(instance: Instance) -> str | None:
+    if instance.encrypted_token:
+        from qradar_cti_sync.secrets import decrypt_token
+
+        return decrypt_token(instance.encrypted_token)
     return os.environ.get(instance.api_token_env_var) or None
+
+
+def set_instance_token(session: Session, instance: Instance, plaintext_token: str) -> None:
+    """The only place a plaintext QRadar token exists outside an HTTP
+    request to QRadar itself or an operator's own environment variable --
+    encrypted immediately, never passed to session.add/commit in cleartext
+    form. Caller commits."""
+    from qradar_cti_sync.secrets import encrypt_token
+
+    instance.encrypted_token = encrypt_token(plaintext_token)
+
+
+def clear_instance_token(instance: Instance) -> None:
+    """Reverts an instance to resolving its token via api_token_env_var --
+    the counterpart to set_instance_token(), for switching back to
+    env-var-managed secrets."""
+    instance.encrypted_token = None
 
 
 def _suggest_token_env_var(instance_name: str) -> str:

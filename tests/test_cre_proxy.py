@@ -33,6 +33,15 @@ class CreProxyTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         os.environ.pop("QRADAR_CTI_SYNC_UI_PASSWORD", None)
         cls.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_cre_proxy_test_"))
+        # auth_required() also checks for a DB-stored admin credential when
+        # the env var is absent (see StoredAdminCredentialTests) -- isolate
+        # this class's DB path so it can never accidentally pick up a
+        # credential set against the default state/qradar_cti_sync.db path
+        # (e.g. a real one an operator set from the Gelişmiş tab), which
+        # would make every proxied request here land on the login page
+        # instead of actually reaching the backend.
+        cls._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(cls.temp_dir / "app.db")
         cls.config_path = cls.temp_dir / "config.json"
         save_config(default_config(), cls.config_path)
 
@@ -64,6 +73,10 @@ class CreProxyTests(unittest.TestCase):
         cls.cre_server.should_exit = True
         cls.cre_thread.join(timeout=5)
         os.environ.pop("QRADAR_CTI_SYNC_CRE_PORT", None)
+        if cls._original_db_path is None:
+            os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_DB_PATH"] = cls._original_db_path
         shutil.rmtree(cls.temp_dir, ignore_errors=True)
 
     def _connection(self) -> http.client.HTTPConnection:

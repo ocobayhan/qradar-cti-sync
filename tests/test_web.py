@@ -71,6 +71,7 @@ from qradar_cti_sync.web import (
     render_audit_tab,
     render_cti_deger_satiri,
     render_gelismis_tab,
+    render_hedef_satiri,
     render_instance_referans_seti_satiri,
     render_kural_karsilastirma_liste,
     render_kural_karsilastirma_tab,
@@ -85,6 +86,7 @@ from qradar_cti_sync.web import (
     render_kaynak_secici,
     render_panel_tab,
     render_yayinla_tab,
+    save_instances_from_form,
     save_scan_snapshot,
     set_admin_credential_from_form,
     target_is_configured,
@@ -98,7 +100,7 @@ from qradar_cti_sync.web import (
     WebHandler,
 )
 from qradar_cti_sync.db import default_session_factory
-from qradar_cti_sync.instance_registry import add_or_update_instance
+from qradar_cti_sync.instance_registry import add_or_update_instance, get_instance_by_name, resolve_token, set_instance_token
 from qradar_cti_sync.models import AggregatedIOC, CustomSourceConfig
 
 
@@ -2022,6 +2024,142 @@ class StoredAdminCredentialTests(unittest.TestCase):
 
         self.assertEqual(tab, "gelismis")
         self.assertEqual(message, "Yönetici girişi güncellendi")
+
+
+class InstanceTokenFormTests(unittest.TestCase):
+    """The QRadar instance form's masked "Token" field (save_instances_
+    from_form / render_hedef_satiri) -- typing a token directly instead of
+    managing an environment variable per instance. QRADAR_CTI_SYNC_DB_PATH
+    is set here for the same reason as InstanceTokenEncryptionTests in
+    test_instance_registry.py: secrets.py's key file is derived from that
+    env var, not from whatever path a caller passes to
+    default_session_factory directly."""
+
+    def setUp(self) -> None:
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_instance_token_form_test_"))
+        self._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(self.temp_dir / "app.db")
+
+    def tearDown(self) -> None:
+        if self._original_db_path is None:
+            os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_DB_PATH"] = self._original_db_path
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_submitting_a_token_encrypts_and_stores_it(self) -> None:
+        form = {
+            "target_count": ["1"],
+            "target_name_0": ["lab1"],
+            "target_base_url_0": ["https://qradar-lab.local"],
+            "target_token_env_0": [""],
+            "target_token_0": ["s3cr3t-qradar-token"],
+            "target_api_version_0": ["16.0"],
+        }
+
+        save_instances_from_form(form)
+
+        with default_session_factory()() as session:
+            instance = get_instance_by_name(session, "lab1")
+            self.assertIsNotNone(instance.encrypted_token)
+            self.assertEqual(resolve_token(instance), "s3cr3t-qradar-token")
+
+    def test_leaving_the_token_field_blank_preserves_the_existing_token(self) -> None:
+        with default_session_factory()() as session:
+            instance = add_or_update_instance(
+                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="T"
+            )
+            set_instance_token(session, instance, "original-token")
+            session.commit()
+
+        form = {
+            "target_count": ["1"],
+            "target_name_0": ["lab1"],
+            "target_base_url_0": ["https://qradar-lab.local"],
+            "target_token_env_0": ["T"],
+            "target_token_0": [""],
+            "target_api_version_0": ["16.0"],
+        }
+
+        save_instances_from_form(form)
+
+        with default_session_factory()() as session:
+            instance = get_instance_by_name(session, "lab1")
+            self.assertEqual(resolve_token(instance), "original-token")
+
+    def test_submitting_a_new_token_overwrites_the_old_one(self) -> None:
+        with default_session_factory()() as session:
+            instance = add_or_update_instance(
+                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="T"
+            )
+            set_instance_token(session, instance, "old-token")
+            session.commit()
+
+        form = {
+            "target_count": ["1"],
+            "target_name_0": ["lab1"],
+            "target_base_url_0": ["https://qradar-lab.local"],
+            "target_token_env_0": ["T"],
+            "target_token_0": ["new-token"],
+            "target_api_version_0": ["16.0"],
+        }
+
+        save_instances_from_form(form)
+
+        with default_session_factory()() as session:
+            instance = get_instance_by_name(session, "lab1")
+            self.assertEqual(resolve_token(instance), "new-token")
+
+    def test_render_hedef_satiri_never_echoes_the_stored_token(self) -> None:
+        with default_session_factory()() as session:
+            instance = add_or_update_instance(
+                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="T"
+            )
+            set_instance_token(session, instance, "s3cr3t-qradar-token")
+            session.commit()
+            instance = get_instance_by_name(session, "lab1")
+
+        rendered = render_hedef_satiri(instance, 0)
+
+        self.assertNotIn("s3cr3t-qradar-token", rendered)
+        self.assertIn('type="password"', rendered)
+
+    def test_render_hedef_satiri_placeholder_reflects_whether_a_token_is_set(self) -> None:
+        with default_session_factory()() as session:
+            no_token_instance = add_or_update_instance(
+                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="T"
+            )
+            session.commit()
+            no_token_instance = get_instance_by_name(session, "lab1")
+
+        rendered_without = render_hedef_satiri(no_token_instance, 0)
+        self.assertIn("QRadar API tokenini", rendered_without)
+
+        with default_session_factory()() as session:
+            instance = get_instance_by_name(session, "lab1")
+            set_instance_token(session, instance, "s3cr3t-qradar-token")
+            session.commit()
+            instance = get_instance_by_name(session, "lab1")
+
+        rendered_with = render_hedef_satiri(instance, 0)
+        self.assertIn("değiştirmek için yeni token gir", rendered_with)
+
+    def test_readiness_badge_is_ready_once_a_token_is_encrypted_with_no_env_var(self) -> None:
+        with default_session_factory()() as session:
+            instance = add_or_update_instance(
+                session,
+                name="lab1",
+                base_url="https://qradar-lab.local",
+                api_token_env_var="QCS_NEVER_SET_FOR_THIS_TEST",
+            )
+            set_instance_token(session, instance, "s3cr3t-qradar-token")
+            session.commit()
+            instance = get_instance_by_name(session, "lab1")
+
+        rendered = render_hedef_satiri(instance, 0)
+
+        self.assertIn("Hazır", rendered)
+        self.assertNotIn("Token ayarlanmadı", rendered)
 
 
 if __name__ == "__main__":

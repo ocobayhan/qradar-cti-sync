@@ -13,9 +13,14 @@ requires-python = ">=3.11"
 # read from -- it's no longer CRE-specific, so it's a base dependency now.
 # The base install stops being zero-dependency here, a deliberate trade-off:
 # only fastapi/uvicorn (needed to actually *serve* the CRE comparator) stay
-# behind the optional [cre] extra.
+# behind the optional [cre] extra. cryptography backs qradar_cti_sync.secrets
+# (Fernet, i.e. AES-CBC+HMAC) -- QRadar API tokens can be typed directly into
+# the web form and are encrypted at rest instead of requiring an operator to
+# hand-manage one environment variable per instance; rolling a custom cipher
+# instead of using a vetted library was never on the table for this.
 dependencies = [
   "sqlalchemy>=2.0,<3.0",
+  "cryptography>=42",
 ]
 
 [project.optional-dependencies]

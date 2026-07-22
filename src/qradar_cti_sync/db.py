@@ -41,6 +41,42 @@ _ENGINE_CACHE: dict[str, Engine] = {}
 _ENGINE_CACHE_LOCK = threading.Lock()
 
 
+def _add_missing_columns(engine: Engine, metadata=None) -> None:
+    """create_all(checkfirst=True) only creates tables that don't exist yet
+    -- it never alters an existing table when a model gains a new column,
+    so a DB file created before that column was added would silently keep
+    raising "no such column" on every query that touches it forever (this
+    project has no migration framework, and DB files persist indefinitely
+    across code changes). Deliberately narrow, not a general migration
+    system: additive-only, one ALTER TABLE ADD COLUMN per column that's in
+    a model but missing from the real table, driven off Base.metadata by
+    default so it covers every model this way, not just whichever one
+    prompted it (metadata is overridable so tests can exercise this
+    against an isolated table instead of the real shared Base). Refuses
+    (loudly, not silently) to add a NOT NULL column this way -- SQLite
+    requires a default for that against a non-empty table, and guessing
+    one would be a real correctness risk; that case needs a hand-written
+    migration instead."""
+    metadata = metadata if metadata is not None else Base.metadata
+    with engine.begin() as conn:
+        for table in metadata.sorted_tables:
+            existing_columns = {
+                row[1] for row in conn.exec_driver_sql(f'PRAGMA table_info("{table.name}")').fetchall()
+            }
+            if not existing_columns:
+                continue  # table doesn't exist yet -- create_all() above just made it, already current
+            for column in table.columns:
+                if column.name in existing_columns:
+                    continue
+                if not column.nullable:
+                    raise RuntimeError(
+                        f"{table.name}.{column.name} is new, NOT NULL, and has no safe default for "
+                        "existing rows -- needs a hand-written migration, not the additive auto-migration."
+                    )
+                column_type = column.type.compile(dialect=conn.dialect)
+                conn.exec_driver_sql(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {column_type}')
+
+
 def make_engine(db_path: Path) -> Engine:
     key = str(db_path.resolve())
     with _ENGINE_CACHE_LOCK:
@@ -59,6 +95,7 @@ def make_engine(db_path: Path) -> Engine:
             engine = create_engine(f"sqlite:///{db_path.as_posix()}", future=True, connect_args={"timeout": 30})
             _ENGINE_CACHE[key] = engine
         Base.metadata.create_all(engine, checkfirst=True)
+        _add_missing_columns(engine)
         return engine
 
 

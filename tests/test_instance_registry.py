@@ -14,12 +14,14 @@ import json
 from qradar_cti_sync.db import default_session_factory
 from qradar_cti_sync.instance_registry import (
     add_or_update_instance,
+    clear_instance_token,
     delete_instance,
     get_instance_by_base_url,
     get_instance_by_name,
     list_instances,
     migrate_legacy_targets,
     resolve_token,
+    set_instance_token,
 )
 
 
@@ -117,6 +119,79 @@ class InstanceRegistryTests(unittest.TestCase):
             add_or_update_instance(
                 session, name="lab1", base_url="https://a.local", api_token_env_var="QCS_TEST_TOKEN_VAR_UNSET"
             )
+            session.commit()
+            instance = get_instance_by_name(session, "lab1")
+            self.assertIsNone(resolve_token(instance))
+
+
+class InstanceTokenEncryptionTests(unittest.TestCase):
+    """set_instance_token/clear_instance_token/resolve_token's encrypted-
+    over-env-var precedence. QRADAR_CTI_SYNC_DB_PATH is set here (matching
+    the temp dir also passed explicitly to default_session_factory) because
+    secrets.py's key file location is derived from that env var, not from
+    whatever path a caller happens to pass to default_session_factory --
+    every real call site in this app relies on that env var alone (see
+    secrets._key_path's docstring), so these tests must too or the
+    encryption key would land next to the wrong database."""
+
+    def setUp(self) -> None:
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_instance_token_test_"))
+        self._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(self.temp_dir / "app.db")
+        self.factory = default_session_factory(self.temp_dir / "app.db")
+
+    def tearDown(self) -> None:
+        if self._original_db_path is None:
+            os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_DB_PATH"] = self._original_db_path
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_resolve_token_prefers_encrypted_token_over_env_var(self) -> None:
+        os.environ["QCS_TEST_ENCRYPTED_PRECEDENCE"] = "env-value"
+        try:
+            with self.factory() as session:
+                instance = add_or_update_instance(
+                    session, name="lab1", base_url="https://a.local", api_token_env_var="QCS_TEST_ENCRYPTED_PRECEDENCE"
+                )
+                set_instance_token(session, instance, "encrypted-value")
+                session.commit()
+                instance = get_instance_by_name(session, "lab1")
+                self.assertEqual(resolve_token(instance), "encrypted-value")
+        finally:
+            os.environ.pop("QCS_TEST_ENCRYPTED_PRECEDENCE", None)
+
+    def test_encrypted_token_never_stored_as_plaintext(self) -> None:
+        with self.factory() as session:
+            instance = add_or_update_instance(session, name="lab1", base_url="https://a.local", api_token_env_var="T")
+            set_instance_token(session, instance, "s3cr3t-qradar-token")
+            session.commit()
+            instance = get_instance_by_name(session, "lab1")
+            self.assertNotEqual(instance.encrypted_token, "s3cr3t-qradar-token")
+            self.assertNotIn("s3cr3t-qradar-token", instance.encrypted_token)
+
+    def test_clear_instance_token_falls_back_to_env_var(self) -> None:
+        os.environ["QCS_TEST_CLEAR_FALLBACK"] = "env-value"
+        try:
+            with self.factory() as session:
+                instance = add_or_update_instance(
+                    session, name="lab1", base_url="https://a.local", api_token_env_var="QCS_TEST_CLEAR_FALLBACK"
+                )
+                set_instance_token(session, instance, "encrypted-value")
+                session.commit()
+
+            with self.factory() as session:
+                instance = get_instance_by_name(session, "lab1")
+                clear_instance_token(instance)
+                session.commit()
+                instance = get_instance_by_name(session, "lab1")
+                self.assertEqual(resolve_token(instance), "env-value")
+        finally:
+            os.environ.pop("QCS_TEST_CLEAR_FALLBACK", None)
+
+    def test_resolve_token_with_no_encrypted_token_and_no_env_var_returns_none(self) -> None:
+        with self.factory() as session:
+            add_or_update_instance(session, name="lab1", base_url="https://a.local", api_token_env_var="QCS_NEVER_SET")
             session.commit()
             instance = get_instance_by_name(session, "lab1")
             self.assertIsNone(resolve_token(instance))

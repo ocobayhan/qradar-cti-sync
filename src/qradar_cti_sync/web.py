@@ -811,8 +811,11 @@ def save_instances_from_form(form: dict[str, list[str]]) -> None:
     which built a list embedded in AppConfig -- instances aren't part of
     AppConfig anymore. Preserves the exact same UX convention as before:
     blanking a row's name+URL removes that instance on save; "+ Hedef
-    ekle" appends one placeholder draft row."""
-    from qradar_cti_sync.instance_registry import add_or_update_instance, delete_instance
+    ekle" appends one placeholder draft row. target_token_{index} is a
+    masked field: submitted blank means "leave whatever's already stored
+    alone" (matches this row's already-loaded state, not "clear it") --
+    only a genuinely non-empty submission encrypts and overwrites."""
+    from qradar_cti_sync.instance_registry import add_or_update_instance, delete_instance, set_instance_token
 
     with default_session_factory()() as session:
         existing_names = {item.name for item in _db_list_instances(session)}
@@ -824,7 +827,7 @@ def save_instances_from_form(form: dict[str, list[str]]) -> None:
             if not name or not base_url:
                 continue
             token_env = _str_value(form, f"target_token_env_{index}", "").strip()
-            add_or_update_instance(
+            instance = add_or_update_instance(
                 session,
                 name=name,
                 base_url=base_url,
@@ -833,6 +836,9 @@ def save_instances_from_form(form: dict[str, list[str]]) -> None:
                 verify_tls=_bool_value(form, f"target_verify_tls_{index}", True),
                 enabled=_bool_value(form, f"target_enabled_{index}", True),
             )
+            new_token = _str_value(form, f"target_token_{index}", "")
+            if new_token:
+                set_instance_token(session, instance, new_token)
             submitted_names.add(name)
 
         if form.get("add_target", [""])[0] == "1":
@@ -3801,7 +3807,7 @@ def render_qradar_hedefleri_paneli(config: AppConfig) -> str:
       <div class="settings-panel-header">
         <span class="settings-panel-title">QRadar hedefleri ({target_count})</span>
       </div>
-      <p class="settings-panel-note">Her hedef bağımsız bir QRadar'a karşılık gelir; kurallar hangi hedefe yayın yapacağını seçer. Token, form'a doğrudan yazılmaz — burada sadece token'ı tutan ortam değişkeninin adını belirtirsin, gerçek değeri sunucu ortamında ayarlarsın. Bir hedefi kaldırmak için adını ve adresini boşaltıp Kaydet'e bas.</p>
+      <p class="settings-panel-note">Her hedef bağımsız bir QRadar'a karşılık gelir; kurallar hangi hedefe yayın yapacağını seçer. Token'ı doğrudan aşağıya yapıştırabilirsin — şifrelenmiş olarak saklanır, kaydettikten sonra bir daha ekranda görünmez, sadece üzerine yenisini yazarak değiştirebilirsin. Ortam değişkeni alanı, token alanını boş bırakırsan (ör. Docker'da secret olarak yönetmek istersen) kullanılır. Bir hedefi kaldırmak için adını ve adresini boşaltıp Kaydet'e bas.</p>
       <form method="post" style="padding:16px; display:flex; flex-direction:column; gap:14px">
         <input type="hidden" name="tab" value="gelismis">
         <input type="hidden" name="targets_present" value="1">
@@ -3839,7 +3845,12 @@ def render_hedef_satiri(target: Instance, index: int) -> str:
           <input class="form-input" type="text" name="target_base_url_{index}" value="{html.escape(target.base_url)}" placeholder="https://qradar.ornek.local">
         </div>
         <div class="form-group">
-          <label class="form-label">Token ortam değişkeni</label>
+          <label class="form-label">Token{' — ayarlı, üzerine yazmak için gir' if target.encrypted_token else ''}</label>
+          <input class="form-input" type="password" name="target_token_{index}" autocomplete="new-password"
+            placeholder="{'•••••••• (değiştirmek için yeni token gir)' if target.encrypted_token else 'QRadar API tokenini buraya yapıştır'}">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Token ortam değişkeni <span class="text-muted" style="font-weight:400; text-transform:none">(yukarıdaki boşsa kullanılır)</span></label>
           <input class="form-input" type="text" name="target_token_env_{index}" value="{html.escape(target.api_token_env_var)}" placeholder="ör. QRADAR_TOKEN_LAB1">
         </div>
         <div class="form-group">
