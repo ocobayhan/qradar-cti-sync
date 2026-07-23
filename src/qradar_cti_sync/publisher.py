@@ -95,17 +95,17 @@ class MultiQRadarPublisher(Publisher):
     def __init__(
         self,
         clients: dict[str, QRadarClient],
-        missing_token_instances: dict[str, str] | None = None,
+        missing_token_instances: set[str] | None = None,
     ) -> None:
         self.clients = clients
-        # instance_name -> api_token_env_var, for instances registered in
-        # instance_registry but whose token env var isn't set. Distinct from
-        # "not in self.clients because the name doesn't exist at all" --
-        # publish_rules() skips a rule targeting one of these (an
-        # operational gap, expected to be fixed and retried) instead of
-        # raising, but still raises for a genuinely unknown target_name
-        # (config drift), matching this class's existing behavior.
-        self.missing_token_instances = missing_token_instances or {}
+        # Names of instances registered in instance_registry but with no
+        # resolvable token. Distinct from "not in self.clients because the
+        # name doesn't exist at all" -- publish_rules() skips a rule
+        # targeting one of these (an operational gap, expected to be fixed
+        # and retried) instead of raising, but still raises for a
+        # genuinely unknown target_name (config drift), matching this
+        # class's existing behavior.
+        self.missing_token_instances = missing_token_instances or set()
         # (rule_name, target_name) pairs skipped on the most recent
         # publish_rules() call because of a missing token -- read by the
         # caller afterward to surface a clear message, not just a log line.
@@ -114,11 +114,11 @@ class MultiQRadarPublisher(Publisher):
     @classmethod
     def from_registry(cls, session: Session) -> "MultiQRadarPublisher":
         clients: dict[str, QRadarClient] = {}
-        missing_token_instances: dict[str, str] = {}
+        missing_token_instances: set[str] = set()
         for instance in instance_registry.list_instances(session, enabled_only=True):
             token = instance_registry.resolve_token(instance)
             if not token:
-                missing_token_instances[instance.name] = instance.api_token_env_var
+                missing_token_instances.add(instance.name)
                 continue
             clients[instance.name] = QRadarClient(
                 base_url=instance.base_url,

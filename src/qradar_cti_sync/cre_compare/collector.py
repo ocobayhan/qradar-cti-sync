@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Callable
@@ -21,6 +20,7 @@ from qradar_cti_sync.cre_compare.models import (
     RuleSnapshot,
 )
 from qradar_cti_sync.cre_compare.qradar_analytics_client import QRadarAnalyticsClient
+from qradar_cti_sync.instance_registry import resolve_token
 
 ClientFactory = Callable[[Instance, str], QRadarAnalyticsClient]
 
@@ -284,9 +284,9 @@ def collect_instance(
 
         result = InstanceCollectionResult(instance_name=instance.name)
 
-        token = os.environ.get(instance.api_token_env_var)
+        token = resolve_token(instance)
         if not token:
-            result.error = f"Environment variable {instance.api_token_env_var!r} is not set"
+            result.error = f"No token configured for instance {instance.name!r}"
             instance.last_error = result.error
             session.commit()
             return result

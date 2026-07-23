@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import re
 from pathlib import Path
 
@@ -21,15 +20,19 @@ class Instance(Base):
     for "which QRadar instances exist and how do we talk to them" across
     both the CTI-sync publish path and the CRE comparator.
 
-    Two ways to supply the API token, resolve_token() below picks between
-    them: api_token_env_var names an environment variable (never stores
-    the value itself -- the original model, still the only option for
-    Docker/env-var-managed secrets), or encrypted_token holds the token
-    encrypted at rest (qradar_cti_sync.secrets, Fernet) so it can be typed
-    directly into the web form -- the form only ever writes to this
-    column, never displays it back once saved. encrypted_token wins
-    when both are present (set_instance_token() is always a deliberate,
-    most-recent action)."""
+    The API token is supplied by pasting it into the Gelişmiş web form
+    (encrypted at rest -- qradar_cti_sync.secrets, Fernet -- via
+    set_instance_token(); resolve_token() decrypts it on demand). The
+    form never displays a stored token back once saved.
+
+    api_token_env_var is legacy: this app used to resolve tokens by name
+    from an environment variable instead, one per instance. Kept as a
+    NOT NULL column only because retrofitting a live SQLite database to
+    actually drop it is real migration work this app's additive-only
+    auto-migration (db.py) deliberately doesn't attempt (see its
+    docstring) -- the column is auto-populated on creation and never read,
+    written to, or shown anywhere else. resolve_token() does not consult
+    it; an instance with no encrypted_token simply has no token."""
 
     __tablename__ = "instances"
 
@@ -56,18 +59,19 @@ def add_or_update_instance(
     session: Session,
     name: str,
     base_url: str,
-    api_token_env_var: str,
     api_version: str = "16.0",
     verify_tls: bool = True,
     sync_interval_minutes: int = 60,
     enabled: bool = True,
 ) -> Instance:
     """Upsert by unique name -- mirrors the existing `cre add-instance` CLI
-    semantics exactly (add or update, never a duplicate row)."""
+    semantics exactly (add or update, never a duplicate row). Never touches
+    the token -- use set_instance_token()/clear_instance_token() for that,
+    so a plain "save this instance's name/URL/settings" call can never
+    accidentally clobber a previously-set token."""
     existing = session.execute(select(Instance).where(Instance.name == name)).scalar_one_or_none()
     if existing is not None:
         existing.base_url = base_url
-        existing.api_token_env_var = api_token_env_var
         existing.api_version = api_version
         existing.verify_tls = verify_tls
         existing.sync_interval_minutes = sync_interval_minutes
@@ -76,7 +80,7 @@ def add_or_update_instance(
     instance = Instance(
         name=name,
         base_url=base_url,
-        api_token_env_var=api_token_env_var,
+        api_token_env_var=_suggest_token_env_var(name),  # legacy/inert -- see Instance's docstring
         api_version=api_version,
         verify_tls=verify_tls,
         sync_interval_minutes=sync_interval_minutes,
@@ -110,27 +114,29 @@ def delete_instance(session: Session, name: str) -> bool:
 
 
 def resolve_token(instance: Instance) -> str | None:
-    if instance.encrypted_token:
-        from qradar_cti_sync.secrets import decrypt_token
+    """None means "no token configured" -- there is no other source to
+    fall back to (see Instance's docstring: api_token_env_var is legacy
+    and never consulted here)."""
+    if not instance.encrypted_token:
+        return None
+    from qradar_cti_sync.secrets import decrypt_token
 
-        return decrypt_token(instance.encrypted_token)
-    return os.environ.get(instance.api_token_env_var) or None
+    return decrypt_token(instance.encrypted_token)
 
 
 def set_instance_token(session: Session, instance: Instance, plaintext_token: str) -> None:
     """The only place a plaintext QRadar token exists outside an HTTP
-    request to QRadar itself or an operator's own environment variable --
-    encrypted immediately, never passed to session.add/commit in cleartext
-    form. Caller commits."""
+    request to QRadar itself -- encrypted immediately, never passed to
+    session.add/commit in cleartext form. Caller commits."""
     from qradar_cti_sync.secrets import encrypt_token
 
     instance.encrypted_token = encrypt_token(plaintext_token)
 
 
 def clear_instance_token(instance: Instance) -> None:
-    """Reverts an instance to resolving its token via api_token_env_var --
-    the counterpart to set_instance_token(), for switching back to
-    env-var-managed secrets."""
+    """The counterpart to set_instance_token() -- after this, the instance
+    has no token configured at all (resolve_token() returns None) until
+    set_instance_token() is called again."""
     instance.encrypted_token = None
 
 
@@ -139,7 +145,7 @@ def _suggest_token_env_var(instance_name: str) -> str:
     return f"QRADAR_TOKEN_{slug}"
 
 
-def migrate_legacy_targets(session: Session, config_path: Path) -> list[tuple[str, str]]:
+def migrate_legacy_targets(session: Session, config_path: Path) -> list[str]:
     """One-time move off AppConfig.qradar_targets (the plaintext-token JSON
     field, removed from the dataclass entirely) onto this shared, DB-backed
     registry. Safe to call on every startup:
@@ -152,12 +158,11 @@ def migrate_legacy_targets(session: Session, config_path: Path) -> list[tuple[st
       the latter catches an operator who separately registered the same
       QRadar console via `cre add-instance` under a different name, so this
       never creates a confusing duplicate.
-    - The plaintext token value itself is never copied anywhere -- can't
-      durably create an environment variable from inside a running
-      process, and copying the secret into the DB would defeat the whole
-      point of the env-var model. Instead, a suggested env var name is
-      generated and returned so the caller can tell the operator exactly
-      what to set.
+    - The plaintext token is encrypted immediately via set_instance_token()
+      and stored on the new instance -- unlike the old env-var-only model
+      this superseded, there's now a legitimate at-rest storage path, so
+      the migration can finish the job completely instead of leaving the
+      operator an env var to go set by hand.
     - Only after every new row is committed does this re-save the config
       file (an ordinary load+save round trip through AppConfig, which no
       longer emits qradar_targets at all) -- so a DB write failure leaves
@@ -173,7 +178,7 @@ def migrate_legacy_targets(session: Session, config_path: Path) -> list[tuple[st
     if not legacy_targets:
         return []
 
-    created: list[tuple[str, str]] = []
+    created: list[str] = []
     for target in legacy_targets:
         name = str(target.get("name", "")).strip()
         base_url = str(target.get("base_url", "")).strip()
@@ -183,16 +188,17 @@ def migrate_legacy_targets(session: Session, config_path: Path) -> list[tuple[st
         if existing is not None:
             print(f"migrate-targets: '{name}' already registered as instance '{existing.name}', skipping")
             continue
-        env_var = _suggest_token_env_var(name)
-        add_or_update_instance(
+        instance = add_or_update_instance(
             session,
             name=name,
             base_url=base_url,
-            api_token_env_var=env_var,
             api_version=str(target.get("api_version", "16.0")),
             verify_tls=bool(target.get("verify_tls", True)),
         )
-        created.append((name, env_var))
+        token = str(target.get("api_token", "")).strip()
+        if token:
+            set_instance_token(session, instance, token)
+        created.append(name)
     session.commit()
 
     config = load_config(config_path)

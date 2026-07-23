@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from qradar_cti_sync.cre_compare.collector import collect_all, collect_instance
 from qradar_cti_sync.cre_compare.models import BuildingBlockSnapshot, Instance, ReferenceSetRegistry, RuleSnapshot
 from qradar_cti_sync.db import default_session_factory
+from qradar_cti_sync.instance_registry import set_instance_token
 
 
 class FakeAnalyticsClient:
@@ -46,16 +47,27 @@ class CollectorTests(unittest.TestCase):
         # test's data (rmtree(ignore_errors=True) swallows the failure).
         self.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_cre_collector_test_"))
         self.factory = default_session_factory(self.temp_dir / "cre.db")
-        os.environ["CRE_TEST_TOKEN"] = "fake-token"
+        # secrets.py's key file is derived from QRADAR_CTI_SYNC_DB_PATH, not
+        # from whatever path was passed to default_session_factory directly
+        # -- must match self.temp_dir here or set_instance_token's key file
+        # would land next to the ambient default DB instead.
+        self._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(self.temp_dir / "cre.db")
 
     def tearDown(self) -> None:
-        os.environ.pop("CRE_TEST_TOKEN", None)
+        if self._original_db_path is None:
+            os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+        else:
+            os.environ["QRADAR_CTI_SYNC_DB_PATH"] = self._original_db_path
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def _add_instance(self, name="lab1", token_env="CRE_TEST_TOKEN", enabled=True) -> int:
+    def _add_instance(self, name="lab1", with_token=True, enabled=True) -> int:
         with self.factory() as session:
-            instance = Instance(name=name, base_url="https://qradar-lab.local", api_token_env_var=token_env, enabled=enabled)
+            instance = Instance(name=name, base_url="https://qradar-lab.local", api_token_env_var="UNUSED", enabled=enabled)
             session.add(instance)
+            session.flush()
+            if with_token:
+                set_instance_token(session, instance, "fake-token")
             session.commit()
             session.refresh(instance)
             return instance.id
@@ -207,13 +219,13 @@ class CollectorTests(unittest.TestCase):
             row = session.query(ReferenceSetRegistry).one()
             self.assertEqual(row.number_of_elements, 999)
 
-    def test_missing_token_env_var_is_isolated_not_a_crash(self) -> None:
-        instance_id = self._add_instance(token_env="CRE_TOKEN_THAT_DOES_NOT_EXIST")
+    def test_missing_token_is_isolated_not_a_crash(self) -> None:
+        instance_id = self._add_instance(with_token=False)
 
         result = collect_instance(self.factory, instance_id, client_factory=lambda inst, token: FakeAnalyticsClient())
 
         self.assertIsNotNone(result.error)
-        self.assertIn("CRE_TOKEN_THAT_DOES_NOT_EXIST", result.error)
+        self.assertIn("No token configured", result.error)
         with self.factory() as session:
             instance = session.get(Instance, instance_id)
             self.assertIsNotNone(instance.last_error)
@@ -234,8 +246,8 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(session.query(RuleSnapshot).count(), 1)
 
     def test_collect_all_isolates_one_bad_instance_from_the_rest(self) -> None:
-        good_id = self._add_instance(name="good-instance", token_env="CRE_TEST_TOKEN")
-        bad_id = self._add_instance(name="bad-instance", token_env="CRE_TOKEN_MISSING")
+        good_id = self._add_instance(name="good-instance", with_token=True)
+        bad_id = self._add_instance(name="bad-instance", with_token=False)
 
         good_client = FakeAnalyticsClient(rules=[{"id": 1, "name": "Rule A", "enabled": True}])
 

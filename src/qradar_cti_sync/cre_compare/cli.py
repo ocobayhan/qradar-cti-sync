@@ -18,7 +18,10 @@ def add_cre_subcommands(subparsers: argparse._SubParsersAction) -> None:
     add_instance_parser.add_argument("--name", required=True)
     add_instance_parser.add_argument("--base-url", required=True)
     add_instance_parser.add_argument(
-        "--token-env", required=True, help="Name of the environment variable holding the API token"
+        "--token",
+        default=None,
+        help="API token, encrypted at rest immediately (shell history/process-list caveats apply, same as any "
+        "CLI secret flag). Omit to set it later from the Gelişmiş tab's Token field instead.",
     )
     add_instance_parser.add_argument("--api-version", default="16.0")
     add_instance_parser.add_argument("--no-verify-tls", action="store_true")
@@ -49,22 +52,23 @@ def dispatch_cre_command(args: argparse.Namespace) -> int:
 
 def _command_add_instance(args: argparse.Namespace) -> int:
     from qradar_cti_sync.db import default_session_factory
-    from qradar_cti_sync.instance_registry import add_or_update_instance, get_instance_by_name
+    from qradar_cti_sync.instance_registry import add_or_update_instance, get_instance_by_name, set_instance_token
 
     factory = default_session_factory()
     with factory() as session:
         action = "Updated" if get_instance_by_name(session, args.name) is not None else "Added"
-        add_or_update_instance(
+        instance = add_or_update_instance(
             session,
             name=args.name,
             base_url=args.base_url,
-            api_token_env_var=args.token_env,
             api_version=args.api_version,
             verify_tls=not args.no_verify_tls,
             sync_interval_minutes=args.sync_interval_minutes,
         )
+        if args.token:
+            set_instance_token(session, instance, args.token)
         session.commit()
-    print(f"{action} instance '{args.name}'")
+    print(f"{action} instance '{args.name}'" + (" with token" if args.token else " (no token set -- add one from the Gelişmiş tab)"))
     return 0
 
 
@@ -80,10 +84,11 @@ def _command_list_instances() -> int:
             return 0
         for inst in instances:
             status = "enabled" if inst.enabled else "disabled"
+            token_status = "set" if inst.encrypted_token else "not set"
             last = inst.last_collected_at.isoformat() if inst.last_collected_at else "never"
             error = f" (last error: {inst.last_error})" if inst.last_error else ""
             print(
-                f"{inst.name} [{status}] {inst.base_url} token_env={inst.api_token_env_var} "
+                f"{inst.name} [{status}] {inst.base_url} token={token_status} "
                 f"last_collected={last}{error}"
             )
     return 0

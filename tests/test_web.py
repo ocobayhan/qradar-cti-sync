@@ -100,7 +100,13 @@ from qradar_cti_sync.web import (
     WebHandler,
 )
 from qradar_cti_sync.db import default_session_factory
-from qradar_cti_sync.instance_registry import add_or_update_instance, get_instance_by_name, resolve_token, set_instance_token
+from qradar_cti_sync.instance_registry import (
+    add_or_update_instance,
+    clear_instance_token,
+    get_instance_by_name,
+    resolve_token,
+    set_instance_token,
+)
 from qradar_cti_sync.models import AggregatedIOC, CustomSourceConfig
 
 
@@ -579,18 +585,25 @@ class WebPreviewTests(unittest.TestCase):
         )
 
     def test_target_is_configured_detects_placeholder_url_and_missing_token(self) -> None:
-        os.environ["QCS_TEST_READY_TOKEN"] = "s3cr3t"
+        # Isolated inline rather than via class-wide setUp/tearDown -- this
+        # is the only test in this large, mostly-DB-free class that needs
+        # QRADAR_CTI_SYNC_DB_PATH isolation (encrypt_token()'s key file is
+        # derived from it; see secrets._key_path's docstring), and scoping
+        # that to every other unrelated test here would be a much bigger
+        # blast radius than this one test needs.
+        from qradar_cti_sync.secrets import encrypt_token
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="qcs_target_configured_test_"))
+        original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
+        os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(temp_dir / "app.db")
         try:
-            configured = Instance(
-                name="primary", base_url="https://qradar.corp.local", api_token_env_var="QCS_TEST_READY_TOKEN"
-            )
-            placeholder_url = Instance(
-                name="draft", base_url="https://qradar.example.local", api_token_env_var="QCS_TEST_READY_TOKEN"
-            )
-            missing_token = Instance(
-                name="draft2", base_url="https://qradar.corp.local", api_token_env_var="QCS_TOKEN_NOT_SET"
-            )
-            empty_url = Instance(name="empty", base_url="", api_token_env_var="QCS_TEST_READY_TOKEN")
+            configured = Instance(name="primary", base_url="https://qradar.corp.local")
+            configured.encrypted_token = encrypt_token("s3cr3t")
+            placeholder_url = Instance(name="draft", base_url="https://qradar.example.local")
+            placeholder_url.encrypted_token = encrypt_token("s3cr3t")
+            missing_token = Instance(name="draft2", base_url="https://qradar.corp.local")  # no token set
+            empty_url = Instance(name="empty", base_url="")
+            empty_url.encrypted_token = encrypt_token("s3cr3t")
 
             self.assertTrue(target_is_configured(configured))
             self.assertFalse(target_is_configured(placeholder_url))
@@ -602,7 +615,11 @@ class WebPreviewTests(unittest.TestCase):
             self.assertEqual(target_readiness_issue(missing_token), "token")
             self.assertEqual(target_readiness_issue(empty_url), "url")
         finally:
-            os.environ.pop("QCS_TEST_READY_TOKEN", None)
+            if original_db_path is None:
+                os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
+            else:
+                os.environ["QRADAR_CTI_SYNC_DB_PATH"] = original_db_path
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_add_custom_source_rejects_missing_fields_and_name_collisions(self) -> None:
         config = default_config()
@@ -1419,15 +1436,12 @@ class TumReferansSetleriTests(unittest.TestCase):
         self.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_tum_refset_test_"))
         self._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
         os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(self.temp_dir / "app.db")
-        os.environ["QCS_TEST_INSTANCE_TOKEN"] = "s3cr3t"
         with default_session_factory()() as session:
-            add_or_update_instance(
-                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="QCS_TEST_INSTANCE_TOKEN"
-            )
+            instance = add_or_update_instance(session, name="lab1", base_url="https://qradar-lab.local")
+            set_instance_token(session, instance, "s3cr3t")
             session.commit()
 
     def tearDown(self) -> None:
-        os.environ.pop("QCS_TEST_INSTANCE_TOKEN", None)
         if self._original_db_path is None:
             os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
         else:
@@ -1439,10 +1453,10 @@ class TumReferansSetleriTests(unittest.TestCase):
 
     def test_fetch_instance_reference_sets_reports_missing_token(self) -> None:
         instance = _list_instances()[0]
-        instance.api_token_env_var = "QCS_TOKEN_DOES_NOT_EXIST"
+        clear_instance_token(instance)
         sets, error = _fetch_instance_reference_sets(instance)
         self.assertEqual(sets, [])
-        self.assertIn("QCS_TOKEN_DOES_NOT_EXIST", error)
+        self.assertIn("Token ayarlanmadı", error)
 
     @patch("qradar_cti_sync.cre_compare.qradar_analytics_client.urlopen")
     def test_fetch_instance_reference_sets_returns_live_list(self, mock_urlopen) -> None:
@@ -1525,9 +1539,9 @@ class TumReferansSetleriTests(unittest.TestCase):
         message = delete_instance_reference_set(instance, "SET_A")
         self.assertEqual(message, "SET_A silindi")
 
-    def test_actions_raise_a_clear_error_when_token_env_var_is_unset(self) -> None:
+    def test_actions_raise_a_clear_error_when_no_token_is_configured(self) -> None:
         instance = _list_instances()[0]
-        instance.api_token_env_var = "QCS_TOKEN_DOES_NOT_EXIST"
+        clear_instance_token(instance)
         with self.assertRaises(ValueError):
             delete_instance_reference_set(instance, "SET_A")
 
@@ -1592,12 +1606,8 @@ class KuralKarsilastirmaTests(unittest.TestCase):
         self.temp_dir = Path(tempfile.mkdtemp(prefix="qcs_kural_karsilastirma_test_"))
         self._original_db_path = os.environ.get("QRADAR_CTI_SYNC_DB_PATH")
         os.environ["QRADAR_CTI_SYNC_DB_PATH"] = str(self.temp_dir / "app.db")
-        os.environ["QCS_KK_TOKEN_LAB1"] = "s3cr3t-1"
-        os.environ["QCS_KK_TOKEN_LAB2"] = "s3cr3t-2"
 
     def tearDown(self) -> None:
-        os.environ.pop("QCS_KK_TOKEN_LAB1", None)
-        os.environ.pop("QCS_KK_TOKEN_LAB2", None)
         if self._original_db_path is None:
             os.environ.pop("QRADAR_CTI_SYNC_DB_PATH", None)
         else:
@@ -1605,12 +1615,12 @@ class KuralKarsilastirmaTests(unittest.TestCase):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def _add_instance(
-        self, name: str, token_env: str, enabled: bool = True, last_collected_at=None, last_error=None
+        self, name: str, with_token: bool = False, enabled: bool = True, last_collected_at=None, last_error=None
     ) -> int:
         with default_session_factory()() as session:
-            instance = add_or_update_instance(
-                session, name=name, base_url=f"https://{name}", api_token_env_var=token_env, enabled=enabled
-            )
+            instance = add_or_update_instance(session, name=name, base_url=f"https://{name}", enabled=enabled)
+            if with_token:
+                set_instance_token(session, instance, f"fake-token-{name}")
             session.commit()
             session.refresh(instance)
             if last_collected_at is not None or last_error is not None:
@@ -1644,7 +1654,7 @@ class KuralKarsilastirmaTests(unittest.TestCase):
         self.assertIn("Henüz QRadar hedefi eklenmedi", rendered)
 
     def test_render_liste_shows_instance_status_strip(self) -> None:
-        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        self._add_instance("lab1")
         rendered = render_kural_karsilastirma_liste({})
         self.assertIn("lab1", rendered)
         self.assertIn("Hiç toplanmadı", rendered)
@@ -1653,21 +1663,21 @@ class KuralKarsilastirmaTests(unittest.TestCase):
         import datetime as dt
 
         self._add_instance(
-            "lab1", "QCS_KK_TOKEN_LAB1", last_collected_at=dt.datetime.now(dt.timezone.utc), last_error="401 Unauthorized"
+            "lab1", last_collected_at=dt.datetime.now(dt.timezone.utc), last_error="401 Unauthorized"
         )
         rendered = render_kural_karsilastirma_liste({})
         self.assertIn("401 Unauthorized", rendered)
 
     def test_render_liste_never_collected_and_disabled_headers_are_distinct(self) -> None:
-        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")  # never collected
-        self._add_instance("lab2", "QCS_KK_TOKEN_LAB2", enabled=False)  # disabled
+        self._add_instance("lab1")  # never collected
+        self._add_instance("lab2", enabled=False)  # disabled
         rendered = render_kural_karsilastirma_liste({})
         self.assertIn("hiç toplanmadı", rendered)
         self.assertIn("devre dışı", rendered)
 
     def test_render_liste_merges_shared_identifier_and_keeps_instance_only_rule_separate(self) -> None:
-        lab1_id = self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
-        lab2_id = self._add_instance("lab2", "QCS_KK_TOKEN_LAB2")
+        lab1_id = self._add_instance("lab1")
+        lab2_id = self._add_instance("lab2")
         self._add_snapshot(lab1_id, "10", "Shared Rule", "id-shared")
         self._add_snapshot(lab2_id, "77", "Shared Rule", "id-shared")
         self._add_snapshot(lab1_id, "11", "Lab1 Only Rule", "id-lab1-only")
@@ -1686,7 +1696,7 @@ class KuralKarsilastirmaTests(unittest.TestCase):
         self.assertIn('<td class="text-muted">—</td>', rendered)
 
     def test_search_filters_rows_by_rule_name(self) -> None:
-        lab1_id = self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        lab1_id = self._add_instance("lab1")
         self._add_snapshot(lab1_id, "10", "Excessive Failed Logins", "id-1")
         self._add_snapshot(lab1_id, "11", "Port Scan Detected", "id-2")
 
@@ -1701,7 +1711,7 @@ class KuralKarsilastirmaTests(unittest.TestCase):
 
     @patch("qradar_cti_sync.web.UseCaseManagerClient")
     def test_tab_dispatch_routes_fragment_params_to_mitre_slot(self, mock_client_cls) -> None:
-        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        self._add_instance("lab1", with_token=True)
         mock_client_cls.return_value.get_rule_mapping.return_value = {"tactics": ["TA0001"]}
 
         rendered = render_kural_karsilastirma_tab(
@@ -1717,20 +1727,20 @@ class KuralKarsilastirmaTests(unittest.TestCase):
         self.assertIn("—", rendered)
 
     def test_render_mitre_slot_missing_token_shows_dash(self) -> None:
-        self._add_instance("lab1", "QCS_TOKEN_NOT_SET")
+        self._add_instance("lab1", with_token=False)
         rendered = render_mitre_slot("lab1", "10")
         self.assertIn("—", rendered)
 
     @patch("qradar_cti_sync.web.UseCaseManagerClient")
     def test_render_mitre_slot_shows_badge_when_mapping_found(self, mock_client_cls) -> None:
-        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        self._add_instance("lab1", with_token=True)
         mock_client_cls.return_value.get_rule_mapping.return_value = {"tactics": ["TA0001"]}
         rendered = render_mitre_slot("lab1", "10")
         self.assertIn("MITRE eşlemesi var", rendered)
 
     @patch("qradar_cti_sync.web.UseCaseManagerClient")
     def test_render_mitre_slot_shows_no_data_when_mapping_absent(self, mock_client_cls) -> None:
-        self._add_instance("lab1", "QCS_KK_TOKEN_LAB1")
+        self._add_instance("lab1", with_token=True)
         mock_client_cls.return_value.get_rule_mapping.return_value = None
         rendered = render_mitre_slot("lab1", "10")
         self.assertIn("Eşleme yok", rendered)
@@ -2067,7 +2077,7 @@ class InstanceTokenFormTests(unittest.TestCase):
     def test_leaving_the_token_field_blank_preserves_the_existing_token(self) -> None:
         with default_session_factory()() as session:
             instance = add_or_update_instance(
-                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="T"
+                session, name="lab1", base_url="https://qradar-lab.local"
             )
             set_instance_token(session, instance, "original-token")
             session.commit()
@@ -2090,7 +2100,7 @@ class InstanceTokenFormTests(unittest.TestCase):
     def test_submitting_a_new_token_overwrites_the_old_one(self) -> None:
         with default_session_factory()() as session:
             instance = add_or_update_instance(
-                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="T"
+                session, name="lab1", base_url="https://qradar-lab.local"
             )
             set_instance_token(session, instance, "old-token")
             session.commit()
@@ -2113,7 +2123,7 @@ class InstanceTokenFormTests(unittest.TestCase):
     def test_render_hedef_satiri_never_echoes_the_stored_token(self) -> None:
         with default_session_factory()() as session:
             instance = add_or_update_instance(
-                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="T"
+                session, name="lab1", base_url="https://qradar-lab.local"
             )
             set_instance_token(session, instance, "s3cr3t-qradar-token")
             session.commit()
@@ -2127,7 +2137,7 @@ class InstanceTokenFormTests(unittest.TestCase):
     def test_render_hedef_satiri_placeholder_reflects_whether_a_token_is_set(self) -> None:
         with default_session_factory()() as session:
             no_token_instance = add_or_update_instance(
-                session, name="lab1", base_url="https://qradar-lab.local", api_token_env_var="T"
+                session, name="lab1", base_url="https://qradar-lab.local"
             )
             session.commit()
             no_token_instance = get_instance_by_name(session, "lab1")
@@ -2144,14 +2154,9 @@ class InstanceTokenFormTests(unittest.TestCase):
         rendered_with = render_hedef_satiri(instance, 0)
         self.assertIn("değiştirmek için yeni token gir", rendered_with)
 
-    def test_readiness_badge_is_ready_once_a_token_is_encrypted_with_no_env_var(self) -> None:
+    def test_readiness_badge_is_ready_once_a_token_is_encrypted(self) -> None:
         with default_session_factory()() as session:
-            instance = add_or_update_instance(
-                session,
-                name="lab1",
-                base_url="https://qradar-lab.local",
-                api_token_env_var="QCS_NEVER_SET_FOR_THIS_TEST",
-            )
+            instance = add_or_update_instance(session, name="lab1", base_url="https://qradar-lab.local")
             set_instance_token(session, instance, "s3cr3t-qradar-token")
             session.commit()
             instance = get_instance_by_name(session, "lab1")

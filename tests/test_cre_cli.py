@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from qradar_cti_sync.cre_compare.cli import add_cre_subcommands, dispatch_cre_command
 from qradar_cti_sync.db import default_session_factory
-from qradar_cti_sync.instance_registry import Instance
+from qradar_cti_sync.instance_registry import Instance, resolve_token
 
 
 def _parse(argv: list[str]) -> argparse.Namespace:
@@ -26,15 +26,14 @@ def _parse(argv: list[str]) -> argparse.Namespace:
 
 
 class CreCliParsingTests(unittest.TestCase):
-    def test_add_instance_requires_name_base_url_and_token_env(self) -> None:
+    def test_add_instance_requires_name_and_base_url(self) -> None:
         with self.assertRaises(SystemExit):
-            _parse(["add-instance", "--name", "lab1"])  # missing --base-url/--token-env
+            _parse(["add-instance", "--name", "lab1"])  # missing --base-url
 
     def test_add_instance_parses_with_defaults(self) -> None:
-        args = _parse(
-            ["add-instance", "--name", "lab1", "--base-url", "https://x.local", "--token-env", "TOKEN_LAB1"]
-        )
+        args = _parse(["add-instance", "--name", "lab1", "--base-url", "https://x.local"])
         self.assertEqual(args.name, "lab1")
+        self.assertIsNone(args.token)  # --token is optional -- can be set later from the Gelişmiş tab
         self.assertEqual(args.api_version, "16.0")
         self.assertFalse(args.no_verify_tls)
         self.assertEqual(args.sync_interval_minutes, 60)
@@ -65,9 +64,7 @@ class CreCliDispatchTests(unittest.TestCase):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_add_instance_then_list_instances_round_trip(self) -> None:
-        add_args = _parse(
-            ["add-instance", "--name", "lab1", "--base-url", "https://x.local", "--token-env", "TOKEN_LAB1"]
-        )
+        add_args = _parse(["add-instance", "--name", "lab1", "--base-url", "https://x.local"])
         exit_code = dispatch_cre_command(add_args)
         self.assertEqual(exit_code, 0)
 
@@ -83,10 +80,28 @@ class CreCliDispatchTests(unittest.TestCase):
             exit_code = dispatch_cre_command(list_args)
         self.assertEqual(exit_code, 0)
         self.assertIn("lab1", buffer.getvalue())
+        self.assertIn("token=not set", buffer.getvalue())
+
+    def test_add_instance_with_token_encrypts_it(self) -> None:
+        add_args = _parse(["add-instance", "--name", "lab1", "--base-url", "https://x.local", "--token", "s3cr3t"])
+        exit_code = dispatch_cre_command(add_args)
+        self.assertEqual(exit_code, 0)
+
+        factory = default_session_factory(self.temp_dir / "cre.db")
+        with factory() as session:
+            instance = session.query(Instance).filter_by(name="lab1").one()
+            self.assertIsNotNone(instance.encrypted_token)
+            self.assertEqual(resolve_token(instance), "s3cr3t")
+
+        list_args = _parse(["list-instances"])
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            dispatch_cre_command(list_args)
+        self.assertIn("token=set", buffer.getvalue())
 
     def test_add_instance_twice_upserts_by_name(self) -> None:
-        first = _parse(["add-instance", "--name", "lab1", "--base-url", "https://a.local", "--token-env", "T"])
-        second = _parse(["add-instance", "--name", "lab1", "--base-url", "https://b.local", "--token-env", "T"])
+        first = _parse(["add-instance", "--name", "lab1", "--base-url", "https://a.local"])
+        second = _parse(["add-instance", "--name", "lab1", "--base-url", "https://b.local"])
         dispatch_cre_command(first)
         dispatch_cre_command(second)
 

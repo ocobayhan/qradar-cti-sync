@@ -120,10 +120,9 @@ def command_migrate_targets(config_path: str) -> int:
     if not created:
         print("Nothing to migrate (no legacy qradar_targets found, or already migrated).")
         return 0
-    print(f"Migrated {len(created)} legacy QRadar target(s) into the instance registry.")
-    print("Set these environment variables with the real API tokens before publishing:")
-    for name, env_var in created:
-        print(f"  {name}: {env_var}")
+    print(f"Migrated {len(created)} legacy QRadar target(s) into the instance registry (tokens carried over, encrypted at rest):")
+    for name in created:
+        print(f"  {name}")
     return 0
 
 

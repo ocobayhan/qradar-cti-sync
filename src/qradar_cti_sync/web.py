@@ -502,7 +502,7 @@ def load_reference_set_content(config: AppConfig, rule: PublishRule | None) -> R
             rows=[],
             total_count=0,
             source=instance.name,
-            error=f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}",
+            error=f"Token ayarlanmadı: {instance.name} (Gelişmiş sekmesinden ekleyebilirsin)",
         )
     try:
         payload = QRadarClient(
@@ -544,7 +544,7 @@ def delete_reference_value(config: AppConfig, rule: PublishRule, value: str) -> 
         raise ValueError(f"QRadar hedefi bulunamadı: {rule.target_name}")
     token = resolve_token(instance)
     if token is None:
-        raise ValueError(f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}")
+        raise ValueError(f"Token ayarlanmadı: {instance.name} (Gelişmiş sekmesinden ekleyebilirsin)")
     QRadarClient(
         base_url=instance.base_url,
         api_token=token,
@@ -568,7 +568,7 @@ def add_reference_values(config: AppConfig, rule: PublishRule, raw_values: str) 
         raise ValueError(f"QRadar hedefi bulunamadı: {rule.target_name}")
     token = resolve_token(instance)
     if token is None:
-        raise ValueError(f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}")
+        raise ValueError(f"Token ayarlanmadı: {instance.name} (Gelişmiş sekmesinden ekleyebilirsin)")
     added = QRadarClient(
         base_url=instance.base_url,
         api_token=token,
@@ -589,7 +589,7 @@ def add_reference_values(config: AppConfig, rule: PublishRule, raw_values: str) 
 def _instance_qradar_client(instance: Instance) -> QRadarClient:
     token = resolve_token(instance)
     if token is None:
-        raise ValueError(f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}")
+        raise ValueError(f"Token ayarlanmadı: {instance.name} (Gelişmiş sekmesinden ekleyebilirsin)")
     return QRadarClient(
         base_url=instance.base_url,
         api_token=token,
@@ -826,12 +826,10 @@ def save_instances_from_form(form: dict[str, list[str]]) -> None:
             base_url = _str_value(form, f"target_base_url_{index}", "").strip().rstrip("/")
             if not name or not base_url:
                 continue
-            token_env = _str_value(form, f"target_token_env_{index}", "").strip()
             instance = add_or_update_instance(
                 session,
                 name=name,
                 base_url=base_url,
-                api_token_env_var=token_env or f"QRADAR_TOKEN_{name.upper()}",
                 api_version=_str_value(form, f"target_api_version_{index}", "16.0"),
                 verify_tls=_bool_value(form, f"target_verify_tls_{index}", True),
                 enabled=_bool_value(form, f"target_enabled_{index}", True),
@@ -843,12 +841,7 @@ def save_instances_from_form(form: dict[str, list[str]]) -> None:
 
         if form.get("add_target", [""])[0] == "1":
             draft_name = f"qradar-{count + 1}"
-            add_or_update_instance(
-                session,
-                name=draft_name,
-                base_url="",
-                api_token_env_var=f"QRADAR_TOKEN_{draft_name.upper()}",
-            )
+            add_or_update_instance(session, name=draft_name, base_url="")
             submitted_names.add(draft_name)
 
         for name in existing_names - submitted_names:
@@ -1177,8 +1170,8 @@ def run_web_server(config_path: Path, host: str, port: int) -> None:
 
     with default_session_factory()() as session:
         created = migrate_legacy_targets(session, config_path)
-    for name, env_var in created:
-        print(f"Migrated legacy QRadar target '{name}' -> instance registry. Set {env_var} with its API token.")
+    for name in created:
+        print(f"Migrated legacy QRadar target '{name}' -> instance registry (token carried over, encrypted at rest).")
 
     sync_thread = threading.Thread(target=auto_sync_loop, args=(config_path,), daemon=True)
     sync_thread.start()
@@ -3135,7 +3128,7 @@ def _fetch_instance_reference_sets(instance: Instance) -> tuple[list[dict], str]
     collect` run happened to see."""
     token = resolve_token(instance)
     if token is None:
-        return [], f"Token ortam değişkeni ayarlanmadı: {instance.api_token_env_var}"
+        return [], f"Token ayarlanmadı: {instance.name} (Gelişmiş sekmesinden ekleyebilirsin)"
     from qradar_cti_sync.cre_compare.qradar_analytics_client import QRadarAnalyticsClient
 
     try:
@@ -3807,7 +3800,7 @@ def render_qradar_hedefleri_paneli(config: AppConfig) -> str:
       <div class="settings-panel-header">
         <span class="settings-panel-title">QRadar hedefleri ({target_count})</span>
       </div>
-      <p class="settings-panel-note">Her hedef bağımsız bir QRadar'a karşılık gelir; kurallar hangi hedefe yayın yapacağını seçer. Token'ı doğrudan aşağıya yapıştırabilirsin — şifrelenmiş olarak saklanır, kaydettikten sonra bir daha ekranda görünmez, sadece üzerine yenisini yazarak değiştirebilirsin. Ortam değişkeni alanı, token alanını boş bırakırsan (ör. Docker'da secret olarak yönetmek istersen) kullanılır. Bir hedefi kaldırmak için adını ve adresini boşaltıp Kaydet'e bas.</p>
+      <p class="settings-panel-note">Her hedef bağımsız bir QRadar'a karşılık gelir; kurallar hangi hedefe yayın yapacağını seçer. Token'ı doğrudan aşağıya yapıştır — şifrelenmiş olarak saklanır, kaydettikten sonra bir daha ekranda görünmez, sadece üzerine yenisini yazarak değiştirebilirsin. Bir hedefi kaldırmak için adını ve adresini boşaltıp Kaydet'e bas.</p>
       <form method="post" style="padding:16px; display:flex; flex-direction:column; gap:14px">
         <input type="hidden" name="tab" value="gelismis">
         <input type="hidden" name="targets_present" value="1">
@@ -3848,10 +3841,6 @@ def render_hedef_satiri(target: Instance, index: int) -> str:
           <label class="form-label">Token{' — ayarlı, üzerine yazmak için gir' if target.encrypted_token else ''}</label>
           <input class="form-input" type="password" name="target_token_{index}" autocomplete="new-password"
             placeholder="{'•••••••• (değiştirmek için yeni token gir)' if target.encrypted_token else 'QRadar API tokenini buraya yapıştır'}">
-        </div>
-        <div class="form-group">
-          <label class="form-label">Token ortam değişkeni <span class="text-muted" style="font-weight:400; text-transform:none">(yukarıdaki boşsa kullanılır)</span></label>
-          <input class="form-input" type="text" name="target_token_env_{index}" value="{html.escape(target.api_token_env_var)}" placeholder="ör. QRADAR_TOKEN_LAB1">
         </div>
         <div class="form-group">
           <label class="form-label">API sürümü</label>

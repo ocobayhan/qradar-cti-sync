@@ -61,11 +61,11 @@ Config backups run once a day inside the container (`QRADAR_CTI_SYNC_BACKUP_ENAB
 Every QRadar console the app knows about — used for both CTI-sync publishing and the CRE comparator below — lives in one shared, DB-backed registry (not the config JSON file). Register one from the Gelişmiş tab, or via CLI:
 
 ```bash
-qradar-cti-sync cre add-instance --name lab1 --base-url https://qradar-lab.local --token-env QRADAR_TOKEN_LAB1
+qradar-cti-sync cre add-instance --name lab1 --base-url https://qradar-lab.local
 qradar-cti-sync cre list-instances
 ```
 
-There are two ways to give an instance its API token: name an environment variable (`--token-env` above, resolved at connection time, never stored) for Docker/secrets-manager-style setups, or paste the token directly into the **Token** field on the Gelişmiş tab's instance form. A pasted token is encrypted at rest (Fernet/AES, key auto-generated into `state/.secret_key` on first use — override with `QRADAR_CTI_SYNC_SECRET_KEY` if you want the key stored elsewhere) and the form never displays it again once saved, only a masked placeholder; leaving the field blank on a later save keeps whatever's already stored. If both are set for the same instance, the pasted/encrypted token wins. Upgrading from a version that stored QRadar targets in the config file's `qradar_targets` field? Run `qradar-cti-sync migrate-targets` once — it moves them into the registry and prints the environment variable name to set for each target's token (never the token value itself); safe to run again, a second run is a no-op.
+The API token itself is entered directly — paste it into the **Token** field on the Gelişmiş tab's instance form (or pass `--token` to `cre add-instance`, with the usual shell-history/process-list caveats of any CLI secret flag). It's encrypted at rest (Fernet/AES, key auto-generated into `state/.secret_key` on first use — override with `QRADAR_CTI_SYNC_SECRET_KEY` if you want the key stored elsewhere) and the form never displays it again once saved, only a masked placeholder; leaving the field blank on a later save keeps whatever's already stored. Upgrading from a version that stored QRadar targets in the config file's `qradar_targets` field? Run `qradar-cti-sync migrate-targets` once — it moves them into the registry, tokens included (also encrypted at rest immediately, no extra step needed); safe to run again, a second run is a no-op.
 
 ## CRE Rule Comparator
 
